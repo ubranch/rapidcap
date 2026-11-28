@@ -229,7 +229,9 @@ pub fn save_trimmed(source: &Path, from: Duration, to: Duration) -> anyhow::Resu
 pub enum AudioSync {
     /// The device is not playing yet.
     Waiting,
-    /// `played` seconds of sound had reached the speaker at `at`.
+    /// `played` seconds of sound had reached the speaker at `at`. Only the
+    /// Windows sound thread reports it.
+    #[cfg_attr(not(windows), allow(dead_code))]
     Playing { played: Duration, at: Instant },
     /// No sound for this run: the wall clock leads.
     Absent,
