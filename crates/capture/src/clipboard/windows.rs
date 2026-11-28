@@ -1,7 +1,13 @@
 //! Clipboard on Windows: CF_DIBV5 for the pixels, CF_HDROP and CF_UNICODETEXT
 //! for the file, all published in one open/close of the clipboard.
 
-use std::{os::windows::ffi::OsStrExt, path::Path, thread, time::Duration};
+use std::{
+    os::windows::ffi::OsStrExt,
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use super::ClipboardError;
 use crate::SavedCapture;
@@ -10,10 +16,10 @@ use windows::{
         Foundation::{GlobalFree, HANDLE, HGLOBAL},
         System::{
             DataExchange::{
-                CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW,
-                SetClipboardData,
+                CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
+                RegisterClipboardFormatW, SetClipboardData,
             },
-            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
             Ole::{CF_DIBV5, CF_HDROP, CF_UNICODETEXT},
         },
     },
@@ -24,7 +30,7 @@ use windows::{
 /// chat and as a file in a folder.
 pub fn write_clipboard(capture: &SavedCapture) -> Result<(), ClipboardError> {
     let dib = dibv5_bytes(&capture.rgba, capture.width, capture.height)?;
-    write_formats(&capture.path, Some(dib))
+    write_formats(&capture.path, Some(dib), None).map(drop)
 }
 
 /// A recording: the file only.
@@ -35,7 +41,77 @@ pub fn write_clipboard(capture: &SavedCapture) -> Result<(), ClipboardError> {
 /// every file target actually reads, and it is what Explorer produces when you
 /// copy a file. Paste into chat, into a mail draft, into a folder: all work.
 pub fn write_clipboard_file(path: &Path) -> Result<(), ClipboardError> {
-    write_formats(path, None)
+    write_formats(path, None, None).map(drop)
+}
+
+/// The pixels alone, before the file exists: a paste works the moment the
+/// mouse is up, and encoding the PNG runs after. Returns the token this write
+/// put on the clipboard in RapidCap's own format, for [`add_clipboard_file`].
+pub fn write_clipboard_image(rgba: &[u8], width: u32, height: u32) -> Result<u64, ClipboardError> {
+    let dib = dibv5_bytes(rgba, width, height)?;
+    let marker = marker_format()?;
+    let token = next_token();
+    publish(
+        vec![
+            (CF_DIBV5.0 as u32, GlobalBlock::new(&dib)?),
+            (marker, GlobalBlock::new(&token.to_le_bytes())?),
+        ],
+        None,
+    )?;
+    Ok(token)
+}
+
+/// Republishes the pixels with the saved file once it lands, but only if the
+/// clipboard still holds `token`: the user's newer copy wins. `Ok(false)`
+/// means the clipboard had moved on and was left alone. The token is read
+/// with the clipboard open, so no copy can land between the check and the
+/// write - and unlike a sequence number read after the first write, a copy
+/// made right after that write cannot be mistaken for ours.
+pub fn add_clipboard_file(capture: &SavedCapture, token: u64) -> Result<bool, ClipboardError> {
+    let dib = dibv5_bytes(&capture.rgba, capture.width, capture.height)?;
+    write_formats(&capture.path, Some(dib), Some(token))
+}
+
+/// RapidCap's private format: an 8-byte token naming one early image write.
+fn marker_format() -> Result<u32, ClipboardError> {
+    let format = unsafe { RegisterClipboardFormatW(w!("RapidCap Capture Token")) };
+    if format == 0 {
+        return Err(ClipboardError(
+            "register RapidCap token format failed".into(),
+        ));
+    }
+    Ok(format)
+}
+
+/// Unique per write in this process, and time-seeded so another RapidCap
+/// process does not repeat it.
+fn next_token() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_nanos() as u64)
+        .unwrap_or_default();
+    seed ^ (u64::from(std::process::id()) << 32) ^ NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The token on the open clipboard, if RapidCap's format is there.
+fn clipboard_token(marker: u32) -> Option<u64> {
+    let handle = unsafe { GetClipboardData(marker) }.ok()?;
+    let block = HGLOBAL(handle.0);
+    if unsafe { GlobalSize(block) } < 8 {
+        return None;
+    }
+    let pointer = unsafe { GlobalLock(block) };
+    if pointer.is_null() {
+        return None;
+    }
+    let mut bytes = [0_u8; 8];
+    // SAFETY: the block is at least 8 bytes, checked above, and locked.
+    unsafe {
+        std::ptr::copy_nonoverlapping(pointer.cast::<u8>(), bytes.as_mut_ptr(), 8);
+        drop(GlobalUnlock(block));
+    }
+    Some(u64::from_le_bytes(bytes))
 }
 
 /// Plain text, nothing else.
@@ -48,10 +124,18 @@ pub fn write_clipboard_text(text: &str) -> Result<(), ClipboardError> {
         .chain([0])
         .flat_map(u16::to_le_bytes)
         .collect();
-    publish(vec![(CF_UNICODETEXT.0 as u32, GlobalBlock::new(&bytes)?)])
+    publish(
+        vec![(CF_UNICODETEXT.0 as u32, GlobalBlock::new(&bytes)?)],
+        None,
+    )
+    .map(drop)
 }
 
-fn write_formats(path: &Path, dib: Option<Vec<u8>>) -> Result<(), ClipboardError> {
+fn write_formats(
+    path: &Path,
+    dib: Option<Vec<u8>>,
+    only_if: Option<u64>,
+) -> Result<bool, ClipboardError> {
     let text = unicode_path_bytes(path);
     let drop = hdrop_bytes(path);
     let effect = 1_u32.to_le_bytes();
@@ -72,7 +156,7 @@ fn write_formats(path: &Path, dib: Option<Vec<u8>>) -> Result<(), ClipboardError
     formats.push((CF_UNICODETEXT.0 as u32, GlobalBlock::new(&text)?));
     formats.push((CF_HDROP.0 as u32, GlobalBlock::new(&drop)?));
     formats.push((drop_effect, GlobalBlock::new(&effect)?));
-    publish(formats)
+    publish(formats, only_if)
 }
 
 /// Takes the clipboard once and publishes every format on it.
@@ -80,7 +164,14 @@ fn write_formats(path: &Path, dib: Option<Vec<u8>>) -> Result<(), ClipboardError
 /// The five attempts are not a retry policy for a flaky call: `OpenClipboard`
 /// fails while another app holds the clipboard open, which is a normal thing
 /// for an app to do for a few milliseconds after a copy.
-fn publish(mut formats: Vec<(u32, GlobalBlock)>) -> Result<(), ClipboardError> {
+///
+/// With `only_if`, nothing is written unless the clipboard still holds that
+/// RapidCap token once the clipboard is ours; `Ok(false)` reports that.
+fn publish(
+    mut formats: Vec<(u32, GlobalBlock)>,
+    only_if: Option<u64>,
+) -> Result<bool, ClipboardError> {
+    let marker = only_if.map(|_| marker_format()).transpose()?;
     let mut opened = false;
     for _ in 0..5 {
         if unsafe { OpenClipboard(None) }.is_ok() {
@@ -93,6 +184,11 @@ fn publish(mut formats: Vec<(u32, GlobalBlock)>) -> Result<(), ClipboardError> {
         return Err(ClipboardError("clipboard is busy".into()));
     }
     let _close = ClipboardGuard;
+    if let (Some(token), Some(marker)) = (only_if, marker)
+        && clipboard_token(marker) != Some(token)
+    {
+        return Ok(false);
+    }
     unsafe { EmptyClipboard() }.map_err(win_error)?;
 
     for (format, block) in formats.iter_mut() {
@@ -100,7 +196,7 @@ fn publish(mut formats: Vec<(u32, GlobalBlock)>) -> Result<(), ClipboardError> {
         unsafe { SetClipboardData(*format, Some(HANDLE(handle.0))) }.map_err(win_error)?;
         block.transfer();
     }
-    Ok(())
+    Ok(true)
 }
 
 fn dibv5_bytes(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, ClipboardError> {
@@ -217,5 +313,68 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), 20);
         assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 1);
         assert!(bytes.ends_with(&[0, 0, 0, 0]));
+    }
+
+    /// Crop, clipboard bytes and PNG encode of a 2560x1440 grab, the work
+    /// between mouse-up and the saved file. Run with
+    /// `cargo test -p rapidcap-capture --release -- --ignored --nocapture screenshot_pipeline`.
+    #[test]
+    #[ignore = "benchmark; over 2 s in a debug build"]
+    fn screenshot_pipeline_timings() {
+        use crate::{CaptureTarget, FrozenScreen, PhysicalRegion, RawFrame};
+        use std::time::Instant;
+
+        let (width, height) = (2560_u32, 1440_u32);
+        // Flat UI panels with a band of noisy "text" rows: a desktop, not
+        // white noise, so the PNG size means something.
+        let mut seed = 1_u32;
+        let mut bytes = Vec::with_capacity(width as usize * height as usize * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let panel = ((x / 320 + y / 180) % 4) as u8 * 50;
+                let noisy = y % 24 < 12 && x % 640 < 400;
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let ink = if noisy && seed >> 29 == 0 { 0 } else { panel };
+                bytes.extend_from_slice(&[ink, ink.wrapping_add(20), 200, 255]);
+            }
+        }
+        let bounds = PhysicalRegion {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        let screen = FrozenScreen {
+            bounds: bounds.clone(),
+            frame: RawFrame {
+                bytes,
+                width,
+                height,
+                stride: width * 4,
+            },
+        };
+        let dir = std::env::temp_dir().join("rapidcap-bench");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let started = Instant::now();
+        let crop = screen.crop(&CaptureTarget::Region(bounds)).unwrap();
+        let cropped = started.elapsed();
+        let dib = dibv5_bytes(&crop.rgba, crop.width, crop.height).unwrap();
+        let clipboard = started.elapsed() - cropped;
+        let path = crate::save_screenshot(
+            &crop.rgba,
+            crop.width,
+            crop.height,
+            &dir.join("bench"),
+            usize::MAX,
+            90,
+        )
+        .unwrap();
+        let saved = started.elapsed() - cropped - clipboard;
+        let size = std::fs::metadata(&path).unwrap().len();
+        eprintln!(
+            "crop {cropped:?} | dib {clipboard:?} ({} B) | png encode+write {saved:?} ({size} B)",
+            dib.len()
+        );
     }
 }

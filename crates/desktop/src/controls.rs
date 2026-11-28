@@ -1,116 +1,181 @@
-//! The five settings controls, and the row they sit in.
+//! The settings controls, and the row they sit in.
 //!
-//! One depth rule runs through all of them: raised means you press it,
-//! recessed means you read it. A toggle that is off is a cut track, a path is
-//! a cut well, and everything you can actually push has a border and sits on
-//! top of the card.
+//! Drawn after the Mac's small controls (`.controlSize(.small)`): a glass
+//! card holds rows of a label and one control, split by hairline dividers.
+//! Nothing carries a 2px border - the Mac glass has no stroke, only a faint
+//! rim - so fills and the 1px rim do the work.
 //!
 //! Like [`crate::menu`], nothing here owns state. Each function hands back the
 //! element and the caller attaches `on_click` and passes in what is currently
 //! true, which is what lets one `select` serve the frame rate, the quality and
 //! the dithering without three copies of it.
 
-// Built to the design system in one pass, adopted screen by screen - the same
-// arrangement `icons` uses. Settings is the first caller and takes most of it.
-#![allow(dead_code)]
+use gpui::{FontWeight, Role, SharedString, Toggled, Transformation, div, prelude::*, svg};
 
-use gpui::{FontWeight, Role, SharedString, Toggled, div, prelude::*};
-
+use crate::i18n::t;
 use crate::icons::Icon;
 use crate::theme;
-use crate::theme::MONO;
 
-/// A settings row. 44px, or 54 when the label carries a second line.
-const ROW_H: f32 = 44.0;
-const ROW_H_TALL: f32 = 54.0;
-const ROW_PX: f32 = 10.0;
-const ROW_RADIUS: f32 = 6.0;
-const ROW_GAP: f32 = 10.0;
+/// The smallest a settings row gets. Mac `frame(minHeight: 34)`; a row with a
+/// sub-line grows past it (15 + 1 + 13 = 29 still fits).
+const ROW_MIN_H: f32 = theme::ROW_MIN_H;
+/// Label to control. Mac `HStack(spacing: 12)`.
+const ROW_GAP: f32 = theme::ROW_GAP;
+/// Label to its sub-line. Mac `VStack(spacing: 1)`.
+const SUB_GAP: f32 = 1.0;
 
-/// Every control that is not the label column is this tall. A row is 44 and a
-/// control is 30, so the same 7px of air sits above and below all of them.
-const CONTROL_H: f32 = 30.0;
+/// Mac `Divider().opacity(0.3)` between rows: white at 10 %.
+const DIVIDER: u32 = 0xffffff1a;
 
-const TOGGLE_W: f32 = 38.0;
-const TOGGLE_H: f32 = 22.0;
-const KNOB: f32 = 16.0;
-/// Knob inset. The same 3px on both ends, so the travel is the track minus the
+/// NSSwitch at `.small`.
+const TOGGLE_W: f32 = 32.0;
+const TOGGLE_H: f32 = 18.0;
+const KNOB: f32 = 14.0;
+/// Knob inset. The same 2px on both ends, so the travel is the track minus the
 /// knob minus twice this.
-const KNOB_INSET: f32 = 3.0;
+const KNOB_INSET: f32 = 2.0;
+/// The off track: white at 15 %.
+const TOGGLE_OFF: u32 = 0xffffff26;
 
-const STEP_BTN: f32 = 30.0;
-/// The value column in a stepper, at the design's `min-width`. Wide enough for
-/// `Off` and `5 s` - every label [`crate::settings_view::countdown_label`] can
-/// produce - without the buttons moving between them.
-const STEP_VALUE_W: f32 = 52.0;
-const STEP_DISABLED: f32 = 0.35;
+/// NSPopUpButton at `.small`.
+const PICKER_H: f32 = 22.0;
+const PICKER_PL: f32 = 8.0;
+const PICKER_PR: f32 = 4.0;
+const PICKER_RADIUS: f32 = 5.0;
+const PICKER_CHEVRON: f32 = 9.0;
 
-/// The path field, Open button included. Room for `…\RapidCap\Screenshots`
-/// at 12px in either platform's UI font, with the button beside it.
-const PATH_FIELD_W: f32 = 236.0;
+/// The shortcut recorder: a glass capsule, never narrower than a chord.
+const SHORTCUT_H: f32 = 24.0;
+const SHORTCUT_MIN_W: f32 = 78.0;
+const SHORTCUT_PX: f32 = 10.0;
 
-const ACTION_H: f32 = 24.0;
-/// The `Change` button inside a path field. Not a system token: this is the
-/// only raised thing in the product that sits inside a recessed well, so it
-/// needs a fill lighter than the well and darker than a card.
-const ACTION_BG: u32 = 0x2a2a2a;
+/// A small glass button (`Open`, `Reset`).
+const BUTTON_H: f32 = 22.0;
+const BUTTON_PX: f32 = 10.0;
+
 /// The one warm colour in a neutral system, and only ever on text. Lightened
 /// well past a signal red so it stays readable on a near-black row.
 const DANGER: u32 = 0xff8a8a;
-const ACTION_BG_HOVER: u32 = 0x343434;
+
+/// A preset card. Mac `padding(11)`, `minHeight: 96`, radius 14.
+const PRESET_PAD: f32 = 11.0;
+const PRESET_MIN_H: f32 = 96.0;
+const PRESET_GAP: f32 = 6.0;
+const PRESET_ICON: f32 = 16.0;
+/// A selected card is tinted with the accent at 30 %.
+const PRESET_TINT: f32 = 0.3;
 
 /// One row of a settings card.
 ///
-/// `sub` is the consequence of the setting, never a restatement of its name,
-/// and taking it here rather than letting callers build their own label column
-/// is what keeps the 44/54 split from being decided by eye at each call site.
+/// `sub` is the consequence of the setting, never a restatement of its name.
+/// No padding and no hover fill: the card carries the 12px inset, and the Mac
+/// row has no hover state.
 pub fn row(
     id: &'static str,
     label: impl Into<SharedString>,
     sub: Option<SharedString>,
 ) -> gpui::Stateful<gpui::Div> {
-    let tall = sub.is_some();
     div()
         .id(id)
-        .h(theme::u(if tall { ROW_H_TALL } else { ROW_H }))
-        .px(theme::u(ROW_PX))
+        .min_h(theme::u(ROW_MIN_H))
+        // Two-line rows are taller than the minimum; 6 above and below keeps
+        // the sub-line's descenders off the divider.
+        .py(theme::u(6.0))
         .flex()
         .flex_none()
         .items_center()
         .gap(theme::u(ROW_GAP))
-        .rounded(theme::u(ROW_RADIUS))
-        .hover(|style| style.bg(theme::bg_hover()))
-        // Label and sub-line each hold one line. The row's height is fixed, so
-        // a line that wrapped had nowhere to go but over the next row; a font
-        // wider than the one the copy was written against now ends in an
-        // ellipsis instead.
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(theme::u(theme::TEXT_BODY))
-                .text_color(theme::text_label())
-                .child(div().truncate().child(label.into()))
+                .flex()
+                .flex_col()
+                .gap(theme::u(SUB_GAP + 1.0))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(theme::u(theme::TEXT_BODY))
+                        .text_color(theme::text_primary())
+                        .child(label.into()),
+                )
                 .children(sub.map(|sub| {
                     div()
-                        .mt(theme::u(3.0))
                         .truncate()
-                        .text_size(theme::u(theme::TEXT_MICRO))
-                        .text_color(theme::text_muted())
+                        .text_size(theme::u(theme::TEXT_CAPTION))
+                        .text_color(theme::text_secondary())
                         .child(sub)
                 })),
         )
 }
 
-/// A toggle. On is a filled accent track with a white knob; off is a cut one
-/// with a grey knob, so an unset toggle reads as an empty slot rather than as
-/// a dark button that might be broken.
+/// The hairline between two rows of a card.
+pub fn divider() -> gpui::Div {
+    div().h(theme::u(1.0)).flex_none().bg(gpui::rgba(DIVIDER))
+}
+
+/// A section card: glass, 1px rim, radius 14, 12/6 inset, 2 between rows
+/// (Mac `VStack(spacing: 2)`).
+pub fn card() -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(theme::u(2.0))
+        .px(theme::u(12.0))
+        .py(theme::u(6.0))
+        .rounded(theme::u(theme::RADIUS_LG))
+        .bg(theme::glass())
+        .border(theme::u(theme::BORDER))
+        .border_color(theme::glass_edge())
+}
+
+/// A section title outside its card: `CAPTURE`, 10 semibold secondary,
+/// inset 10 to line up with the card's rounded corner.
+pub fn section_title(label: &str) -> gpui::Div {
+    div()
+        .pl(theme::u(10.0))
+        .text_size(theme::u(theme::TEXT_CAPTION))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme::text_secondary())
+        .child(label.to_uppercase())
+}
+
+/// A group heading inside an Advanced card: `Video`, `Audio`.
+pub fn subhead(label: &str) -> gpui::Div {
+    div()
+        .pt(theme::u(8.0))
+        .pb(theme::u(2.0))
+        .text_size(theme::u(theme::TEXT_CAPTION))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme::text_secondary())
+        .child(label.to_string())
+}
+
+/// A toggle. On is an accent track, off a faint white one; the knob is white
+/// in both, as NSSwitch draws it.
 pub fn toggle(id: &'static str, label: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
-    let mut track = div()
+    toggle_enabled(id, label, on, true)
+}
+
+/// A toggle that, when not `enabled`, is drawn at 40% and takes no focus.
+pub fn toggle_enabled(
+    id: &'static str,
+    label: &'static str,
+    on: bool,
+    enabled: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let alpha = if enabled { 1.0 } else { 0.4 };
+    let track: gpui::Hsla = if on {
+        theme::accent()
+    } else {
+        gpui::rgba(TOGGLE_OFF).into()
+    };
+    div()
         .id(id)
         .accessibility_id(id)
-        .focusable()
-        .tab_stop(true)
+        .when(enabled, |toggle| {
+            toggle.focusable().tab_stop(true).cursor_pointer()
+        })
         .role(Role::Switch)
         .aria_label(label)
         .aria_toggled(if on { Toggled::True } else { Toggled::False })
@@ -120,40 +185,27 @@ pub fn toggle(id: &'static str, label: &'static str, on: bool) -> gpui::Stateful
         .w(theme::u(TOGGLE_W))
         .h(theme::u(TOGGLE_H))
         .rounded(theme::u(theme::RADIUS_PILL))
-        .cursor_pointer()
-        // A ring rather than a border, and offset 3 rather than the usual 2:
-        // when this is on it is an accent fill, and an accent border inside an
-        // accent fill is not a focus ring, it is nothing. The 2px transparent
-        // border this used to carry was also eating 2px off every edge of the
-        // track, which put the knob at 5px from the outside rather than 3.
-        .focus_visible(|style| style.shadow(theme::focus_ring(theme::bg_card(), 3.0)));
-    track = if on {
-        track.bg(theme::accent())
-    } else {
-        track.bg(theme::bg_track()).shadow(theme::recessed())
-    };
-    track.child(
-        div()
-            .absolute()
-            .top(theme::u(KNOB_INSET))
-            .left(theme::u(if on {
-                TOGGLE_W - KNOB - KNOB_INSET
-            } else {
-                KNOB_INSET
-            }))
-            .size(theme::u(KNOB))
-            .rounded(theme::u(theme::RADIUS_PILL))
-            .bg(if on {
-                gpui::white()
-            } else {
-                theme::text_muted()
-            }),
-    )
+        // A ring rather than a border: an accent border inside an accent fill
+        // is not a focus ring, and a border would push the knob off its inset.
+        .focus_visible(|style| style.shadow(theme::focus_ring(theme::bg_card(), 3.0)))
+        .bg(track.opacity(alpha))
+        .child(
+            div()
+                .absolute()
+                .top(theme::u(KNOB_INSET))
+                .left(theme::u(if on {
+                    TOGGLE_W - KNOB - KNOB_INSET
+                } else {
+                    KNOB_INSET
+                }))
+                .size(theme::u(KNOB))
+                .rounded(theme::u(theme::RADIUS_PILL))
+                .bg(gpui::white().opacity(alpha)),
+        )
 }
 
-/// A select. The same pill as a footer chip, 30px instead of 36 because it
-/// lives inside a row. Shows the value, never the setting's name: the row
-/// already carries that.
+/// A select, drawn as the Mac's small pop-up: the value and a 9px chevron.
+/// Shows the value, never the setting's name: the row already carries that.
 pub fn select(
     id: &'static str,
     label: &'static str,
@@ -173,186 +225,88 @@ pub fn select(
         .aria_expanded(open)
         .aria_keyshortcuts("Enter Space Up Down Home End")
         .flex_none()
-        .h(theme::u(CONTROL_H))
-        .pl(theme::u(11.0))
-        .pr(theme::u(6.0))
+        .h(theme::u(PICKER_H))
+        .line_height(theme::u(PICKER_H))
+        .pl(theme::u(PICKER_PL))
+        .pr(theme::u(PICKER_PR))
         .flex()
         .items_center()
-        .gap(theme::u(5.0))
-        .rounded(theme::u(theme::RADIUS_PILL))
-        .bg(theme::bg_card())
-        .border_1()
-        .border_color(theme::border_card())
+        .gap(theme::u(4.0))
+        .rounded(theme::u(PICKER_RADIUS))
+        .bg(theme::glass())
         .cursor_pointer()
-        .hover(|style| style.bg(theme::bg_hover()))
-        .focus_visible(|style| style.border_color(theme::accent()))
-        .text_size(theme::u(theme::TEXT_SMALL))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(theme::text_label())
+        .hover(|style| style.bg(theme::glass_hover()))
+        .active(|style| style.bg(theme::glass_pressed()))
+        .focus_visible(|style| style.shadow(theme::focus_ring(theme::bg_card(), 2.0)))
+        .text_size(theme::u(theme::TEXT_CAPTION))
+        .text_color(theme::text_primary())
         .child(value.into())
-        .child(Icon::Chevron.element(theme::u(12.0), theme::text_muted()))
+        .child(Icon::Chevron.element(theme::u(PICKER_CHEVRON), theme::text_secondary()))
 }
 
-/// Which end of a stepper a button is.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Step {
-    Down,
-    Up,
-}
-
-/// A stepper track. Caller fills it with [`step_button`], [`step_value`],
-/// [`step_button`], in that order.
-///
-/// For short bounded ranges only - a stepper is how you change a countdown,
-/// not how you pick from thirty devices.
-pub fn stepper(id: &'static str) -> gpui::Stateful<gpui::Div> {
+/// The panel's segmented track: 2px pad, 2px between slots, no border.
+/// Caller fills it with [`segment`].
+pub fn segmented(id: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .role(Role::RadioGroup)
         .flex_none()
-        .h(theme::u(CONTROL_H))
         .flex()
         .items_center()
+        .p(theme::u(theme::SEG_PAD))
+        .gap(theme::u(theme::SEG_PAD))
         .rounded(theme::u(theme::RADIUS_PILL))
-        .overflow_hidden()
-        .bg(theme::bg_card())
-        .border_1()
-        .border_color(theme::border_card())
+        .bg(theme::glass())
 }
 
-/// One end of a stepper.
-///
-/// Ends disable rather than wrap. A stepper is a number line and you cannot
-/// walk off the end of one, which is the whole reason it is not a menu.
-pub fn step_button(
-    id: &'static str,
-    label: &'static str,
-    step: Step,
-    enabled: bool,
-) -> gpui::Stateful<gpui::Div> {
-    // The design draws these as text, not as icons: a minus sign and a plus at
-    // 14px. Neither is in the icon set, and neither should be - a one-stroke
-    // glyph the font already has does not need a 24 viewBox.
-    let glyph = match step {
-        Step::Down => "\u{2212}",
-        Step::Up => "+",
-    };
-    let mut button = div()
-        .id(id)
-        .accessibility_id(id)
-        .role(Role::Button)
-        .aria_label(label)
-        .size(theme::u(STEP_BTN))
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center();
-    if enabled {
-        button = button
-            .cursor_pointer()
-            .hover(|style| style.bg(theme::bg_hover()));
-    } else {
-        button = button.opacity(STEP_DISABLED);
-    }
-    button
-        .text_size(theme::u(theme::TEXT_ROW))
-        .text_color(theme::text_pill())
-        .child(glyph)
-}
-
-/// The number between a stepper's two buttons.
-///
-/// Tabular digits, so the control is the same width at `9` and at `100` and
-/// the button you are clicking does not move out from under the pointer.
-pub fn step_value(value: impl Into<SharedString>) -> impl IntoElement {
-    div()
-        .min_w(theme::u(STEP_VALUE_W))
-        .flex()
-        .justify_center()
-        .text_size(theme::u(theme::TEXT_SMALL))
-        .font_weight(FontWeight::MEDIUM)
-        .font_features(gpui::FontFeatures(std::sync::Arc::new(vec![(
-            "tnum".into(),
-            1,
-        )])))
-        .text_color(theme::text_label())
-        .child(value.into())
-}
-
-/// A path field: recessed, read-only, truncated from the left.
-///
-/// The tail of a path is the part that identifies it - two capture folders
-/// under two different user profiles differ in the middle, and clipping the
-/// end would show you the half they have in common. `full` goes to the screen
-/// reader, because the visible string is deliberately not the whole one.
-pub fn path_field(
-    id: &'static str,
-    shown: impl Into<SharedString>,
-    full: impl Into<SharedString>,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .aria_label(full.into())
-        // Fixed rather than sharing the row half and half with its label. The
-        // label is two words, and an even split cut `…\RapidCap\Screenshots`
-        // down to `…\RapidCap\Scre…` - an ellipsis on both ends of a path.
-        .w(theme::u(PATH_FIELD_W))
-        .flex_none()
-        .h(theme::u(CONTROL_H))
-        .pl(theme::u(11.0))
-        .pr(theme::u(4.0))
-        .flex()
-        .items_center()
-        .gap(theme::u(8.0))
-        .rounded(theme::u(theme::RADIUS_PILL))
-        .bg(theme::bg_well())
-        .shadow(theme::recessed())
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .text_ellipsis()
-                .text_size(theme::u(theme::TEXT_SMALL))
-                .text_color(theme::text_pill())
-                .child(shown.into()),
-        )
-}
-
-/// The small button that lives inside a path field.
-pub fn action_button(
+/// One slot of a [`segmented`] track. Selected is an accent fill with white
+/// text; the rest are secondary text on the track.
+pub fn segment(
     id: &'static str,
     label: impl Into<SharedString>,
+    selected: bool,
 ) -> gpui::Stateful<gpui::Div> {
+    let label = label.into();
     div()
         .id(id)
         .accessibility_id(id)
         .focusable()
         .tab_stop(true)
-        .role(Role::Button)
+        .role(Role::RadioButton)
+        .aria_label(label.clone())
+        .aria_toggled(if selected {
+            Toggled::True
+        } else {
+            Toggled::False
+        })
         .aria_keyshortcuts("Enter Space")
-        .flex_none()
-        .h(theme::u(ACTION_H))
-        .px(theme::u(10.0))
+        .h(theme::u(theme::SEG_H))
+        .line_height(theme::u(theme::SEG_H))
+        .px(theme::u(theme::SEG_PX))
         .flex()
         .items_center()
+        .justify_center()
         .rounded(theme::u(theme::RADIUS_PILL))
-        .bg(gpui::rgb(ACTION_BG))
         .cursor_pointer()
-        .hover(|style| style.bg(gpui::rgb(ACTION_BG_HOVER)))
-        .focus_visible(|style| style.border_color(theme::accent()))
-        .text_size(theme::u(theme::TEXT_MICRO))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(theme::text_label())
-        .child(label.into())
+        .text_size(theme::u(theme::TEXT_CAPTION))
+        .font_weight(FontWeight::SEMIBOLD)
+        .focus_visible(|style| style.shadow(theme::focus_ring(theme::bg_card(), 2.0)))
+        .map(|slot| {
+            if selected {
+                slot.bg(theme::accent()).text_color(gpui::white())
+            } else {
+                slot.text_color(theme::text_secondary())
+                    .hover(|style| style.bg(theme::glass_hover()))
+                    .active(|style| style.bg(theme::glass_pressed()))
+            }
+        })
+        .child(label)
 }
 
-/// A bordered button that sits in a row rather than inside a field.
-///
-/// The same height as a select and drawn the same way, because it is the same
-/// kind of thing: a control the row is about, not an extra beside one. `danger`
-/// only recolours the text - a filled red button reads as the primary action of
-/// the screen, which destroying every setting is not.
-pub fn ghost_button(
+/// A small glass capsule button: `Open` beside the capture folder, `Reset`.
+/// `danger` only recolours the text - a filled red button reads as the
+/// primary action of the screen, which destroying every setting is not.
+pub fn action_button(
     id: &'static str,
     label: impl Into<SharedString>,
     danger: bool,
@@ -365,71 +319,233 @@ pub fn ghost_button(
         .role(Role::Button)
         .aria_keyshortcuts("Enter Space")
         .flex_none()
-        .h(theme::u(CONTROL_H))
-        .px(theme::u(14.0))
+        .h(theme::u(BUTTON_H))
+        .line_height(theme::u(BUTTON_H))
+        .px(theme::u(BUTTON_PX))
         .flex()
         .items_center()
         .rounded(theme::u(theme::RADIUS_PILL))
-        .bg(theme::bg_card())
-        .border_1()
-        .border_color(theme::border_card())
+        .bg(theme::glass())
         .cursor_pointer()
-        .hover(|style| style.bg(theme::bg_hover()))
-        .focus_visible(|style| style.border_color(theme::accent()))
-        .text_size(theme::u(theme::TEXT_SMALL))
+        .hover(|style| style.bg(theme::glass_hover()))
+        .active(|style| style.bg(theme::glass_pressed()))
+        .focus_visible(|style| style.shadow(theme::focus_ring(theme::bg_card(), 2.0)))
+        .text_size(theme::u(theme::TEXT_CAPTION))
         .font_weight(FontWeight::MEDIUM)
         .text_color(if danger {
             gpui::rgb(DANGER).into()
         } else {
-            theme::text_label()
+            theme::text_primary()
         })
         .child(label.into())
 }
 
-/// A hotkey field. Recessed like a path, because it displays a binding rather
-/// than being the thing you press to fire it.
-///
-/// `clash` means the OS never handed this chord over, and the field swaps the
-/// recess for an amber ring - not both, because the design draws them as one
-/// `box-shadow` and the second declaration replaces the first. The row beside
-/// it says the same thing in words, since colour is not one.
-///
-/// Read-only either way: `Settings::hotkeys` is retired and the shortcuts are
-/// registered from constants, so there is nothing here to capture into. The
-/// accent capturing ring the design system draws arrives with the field that
-/// can be edited, not before it.
-pub fn hotkey_field(binding: impl Into<SharedString>, clash: bool) -> gpui::Div {
+/// The Mac's round glass `IconButton`: a 22px circle with an 11px glyph, used
+/// in the title row (Gallery, Settings) and the preview toolbar. `label` is
+/// what a screen reader says, since the button shows no text.
+pub fn icon_button(
+    id: &'static str,
+    icon: Icon,
+    label: impl Into<SharedString>,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
     div()
+        .id(id)
+        .accessibility_id(id)
+        .focusable()
+        .tab_stop(true)
+        .role(Role::Button)
+        .aria_label(label.into())
+        .aria_keyshortcuts("Enter Space")
         .flex_none()
-        .h(theme::u(CONTROL_H))
-        .px(theme::u(11.0))
+        .size(theme::u(theme::ICON_BTN))
         .flex()
         .items_center()
-        .rounded(theme::u(theme::RADIUS_PILL))
-        .bg(theme::bg_well())
-        .font_family(MONO)
-        .text_size(theme::u(theme::TEXT_MICRO))
-        .map(|field| {
-            if clash {
-                field
-                    .text_color(theme::warn_text())
-                    .border_1()
-                    .border_color(theme::warn_ring())
-            } else {
-                field
-                    .text_color(theme::text_label())
-                    .shadow(theme::recessed())
-            }
-        })
-        .child(binding.into())
+        .justify_center()
+        .rounded_full()
+        .bg(theme::glass())
+        .border(theme::u(theme::BORDER))
+        .border_color(theme::glass_edge())
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::glass_hover()))
+        .active(|style| style.bg(theme::glass_pressed()))
+        .focus_visible(|style| style.border_color(theme::accent()))
+        .child(icon.element(theme::u(theme::ICON_BTN_GLYPH), theme::text_secondary()))
+        .on_click(on_click)
 }
 
-/// How far a toggle knob travels, for the animation that will drive it.
+/// A shortcut field: the chord in a glass capsule, in the UI font as the Mac
+/// recorder shows it.
 ///
-/// Here rather than at the call site so the two ends of the toggle cannot
-/// drift apart: the knob is placed from this same arithmetic above.
-pub fn knob_travel() -> f32 {
-    TOGGLE_W - KNOB - KNOB_INSET * 2.0
+/// `clash` means the OS never handed this chord over: the capsule gets an
+/// amber ring and a warning glyph sits to its left. The row's sub-line says
+/// the same thing in words, since colour is not one.
+///
+/// `recording` means the next chord pressed lands here: the capsule gets an
+/// accent rim and asks for the keys. Clicking the field starts and stops it.
+pub fn shortcut_field(
+    id: &'static str,
+    binding: impl Into<SharedString>,
+    clash: bool,
+    recording: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let binding = binding.into();
+    div()
+        .id(id)
+        .accessibility_id(id)
+        .focusable()
+        .tab_stop(true)
+        .role(Role::Button)
+        .aria_label(binding.clone())
+        .cursor_pointer()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(theme::u(6.0))
+        .children(
+            (clash && !recording).then(|| Icon::Warning.element(theme::u(10.0), theme::warn())),
+        )
+        .child(
+            div()
+                .h(theme::u(SHORTCUT_H))
+                .line_height(theme::u(SHORTCUT_H))
+                .min_w(theme::u(SHORTCUT_MIN_W))
+                .px(theme::u(SHORTCUT_PX))
+                // The rim is always there, transparent until the chord clashes:
+                // a border that came and went moved the text by 1px on every
+                // side, so the warning box sat taller and wider than its
+                // neighbours. Only colours change between the states.
+                .border(theme::u(theme::BORDER))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(theme::u(theme::RADIUS_PILL))
+                .bg(theme::glass())
+                .text_size(theme::u(theme::TEXT_SECONDARY))
+                .font_weight(FontWeight::MEDIUM)
+                .map(|field| {
+                    if recording {
+                        field
+                            .text_color(theme::text_secondary())
+                            .border_color(theme::accent())
+                    } else if clash {
+                        field
+                            .text_color(theme::warn_text())
+                            .border_color(theme::warn_ring())
+                    } else {
+                        field
+                            .text_color(theme::text_primary())
+                            .border_color(gpui::transparent_black())
+                    }
+                })
+                .child(if recording {
+                    SharedString::from(t("Press a shortcut..."))
+                } else {
+                    binding
+                }),
+        )
+}
+
+/// The Advanced disclosure: `ADVANCED` and a 9px chevron that points right
+/// when shut and turns 90° down when open, as the Mac's `chevron.right` does.
+pub fn disclosure(id: &'static str, label: &str, open: bool) -> gpui::Stateful<gpui::Div> {
+    // `Icon::Chevron` is drawn pointing down; a quarter turn back points it
+    // right for the shut state.
+    let turn = if open {
+        0.0
+    } else {
+        -std::f32::consts::FRAC_PI_2
+    };
+    div()
+        .id(id)
+        .accessibility_id(id)
+        .focusable()
+        .tab_stop(true)
+        .role(Role::Button)
+        .aria_label(label.to_string())
+        .aria_expanded(open)
+        .aria_keyshortcuts("Enter Space")
+        .flex()
+        .items_center()
+        .gap(theme::u(6.0))
+        .cursor_pointer()
+        .child(section_title(label))
+        .child(
+            svg()
+                .path(Icon::Chevron.source())
+                .size(theme::u(PICKER_CHEVRON))
+                .flex_none()
+                .text_color(theme::text_secondary())
+                .with_transformation(Transformation::rotate(gpui::radians(turn))),
+        )
+}
+
+/// One quality preset card: glyph, name, two-line tagline.
+pub fn preset_card(
+    id: &'static str,
+    icon: Icon,
+    name: &'static str,
+    tagline: &'static str,
+    selected: bool,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .accessibility_id(id)
+        .focusable()
+        .tab_stop(true)
+        .role(Role::RadioButton)
+        .aria_label(name)
+        .aria_toggled(if selected {
+            Toggled::True
+        } else {
+            Toggled::False
+        })
+        .aria_keyshortcuts("Enter Space")
+        .flex_1()
+        .min_w_0()
+        .min_h(theme::u(PRESET_MIN_H))
+        .p(theme::u(PRESET_PAD))
+        .flex()
+        .flex_col()
+        .gap(theme::u(PRESET_GAP))
+        .rounded(theme::u(theme::RADIUS_LG))
+        .border(theme::u(theme::BORDER))
+        .border_color(theme::glass_edge())
+        .cursor_pointer()
+        .focus_visible(|style| style.border_color(theme::accent()))
+        .map(|card| {
+            if selected {
+                card.bg(theme::glass_tint(PRESET_TINT))
+            } else {
+                card.bg(theme::glass())
+                    .hover(|style| style.bg(theme::glass_hover()))
+                    .active(|style| style.bg(theme::glass_pressed()))
+            }
+        })
+        .child(icon.element(
+            theme::u(PRESET_ICON),
+            if selected {
+                theme::accent()
+            } else {
+                theme::text_primary()
+            },
+        ))
+        .child(
+            div()
+                .text_size(theme::u(theme::TEXT_HEADING))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_primary())
+                .child(name),
+        )
+        .child(
+            div()
+                // Three, not two: at the Windows 12 px caption size the
+                // longest tagline needs a third line in a 440-wide window.
+                .line_clamp(3)
+                .text_size(theme::u(theme::TEXT_CAPTION))
+                .text_color(theme::text_secondary())
+                .child(tagline),
+        )
 }
 
 #[cfg(test)]
@@ -438,24 +554,28 @@ mod tests {
 
     #[test]
     fn the_knob_sits_the_same_distance_from_both_ends() {
-        // Off at 3, on at 38 - 16 - 3 = 19. Symmetric, or the toggle looks
+        // Off at 2, on at 32 - 14 - 2 = 16. Symmetric, or the toggle looks
         // wrong in exactly one of its two states and nowhere else.
-        assert_eq!(KNOB_INSET, 3.0);
-        assert_eq!(TOGGLE_W - KNOB - KNOB_INSET, 19.0);
-        assert_eq!(knob_travel(), 16.0);
+        assert_eq!(KNOB_INSET, 2.0);
+        assert_eq!(TOGGLE_W - KNOB - KNOB_INSET, 16.0);
 
-        // And the same 3 above and below. This is measured against the outer
-        // box, so the track cannot carry a border: GPUI lays absolute children
-        // out from the padding box, and a 2px border would leave the knob
-        // sitting 5px from the edge the user actually sees.
+        // And the same 2 above and below. The track carries no border: GPUI
+        // lays absolute children out from the padding box, so a border would
+        // push the knob off the edge the user actually sees.
         assert_eq!(KNOB_INSET * 2.0 + KNOB, TOGGLE_H);
     }
 
     #[test]
-    fn every_control_clears_the_row_by_the_same_air() {
-        // 44 - 30 leaves 7 above and 7 below. A control that is not 30 tall
-        // breaks the alignment of every row beside it.
-        assert_eq!((ROW_H - CONTROL_H) / 2.0, 7.0);
-        assert_eq!(STEP_BTN, CONTROL_H, "a stepper end must fill its track");
+    fn every_control_fits_the_smallest_row() {
+        // A row is at least 34; nothing in it may force it taller.
+        for height in [
+            TOGGLE_H,
+            PICKER_H,
+            SHORTCUT_H,
+            BUTTON_H,
+            theme::SEG_H + 2.0 * theme::SEG_PAD,
+        ] {
+            assert!(height <= ROW_MIN_H, "{height} overflows a {ROW_MIN_H} row");
+        }
     }
 }

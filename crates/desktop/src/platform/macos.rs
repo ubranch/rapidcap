@@ -140,21 +140,34 @@ pub fn place_main_window(client_width: f32, client_height: f32) {
 /// The min and max sizes have to move first. [`lock_window_size`] pins both to
 /// the current frame to kill the zoom button, and a pinned window ignores
 /// `setFrame_display:` outright.
-pub fn resize_main_window(client_height: f32) {
+/// Resizes the panel to a screen's size, keeping its top-left corner where it
+/// was and then pulling it back inside the visible frame.
+pub fn resize_main_window(client_width: f32, client_height: f32) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
     let Some(window) = panel(mtm) else { return };
     let frame = window.frame();
+    let width = f64::from(client_width);
     let height = f64::from(client_height);
-    if (frame.size.height - height).abs() < 0.5 {
+    if (frame.size.width - width).abs() < 0.5 && (frame.size.height - height).abs() < 0.5 {
         return;
     }
-    let size = NSSize::new(frame.size.width, height);
+    let size = NSSize::new(width, height);
     window.setMinSize(size);
     window.setMaxSize(size);
-    let origin = NSPoint::new(frame.origin.x, frame.origin.y + frame.size.height - height);
-    window.setFrame_display(NSRect::new(origin, size), true);
+    // AppKit's origin is bottom-left, so the top edge stays put by moving the
+    // origin down by the growth.
+    let mut x = frame.origin.x;
+    let mut y = frame.origin.y + frame.size.height - height;
+    if let Some(screen) = window.screen().or_else(|| NSScreen::mainScreen(mtm)) {
+        let visible = screen.visibleFrame();
+        let right = visible.origin.x + visible.size.width;
+        let top = visible.origin.y + visible.size.height;
+        x = x.min(right - width).max(visible.origin.x);
+        y = y.min(top - height).max(visible.origin.y);
+    }
+    window.setFrame_display(NSRect::new(NSPoint::new(x, y), size), true);
 }
 
 pub fn lock_window_size() {

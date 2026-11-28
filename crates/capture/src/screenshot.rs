@@ -5,7 +5,10 @@ use std::{
 
 use chrono::{Datelike, Local};
 
-use crate::{AppPaths, CaptureTarget, OutputNamer, Settings, capture_screenshot, save_screenshot};
+use crate::{
+    AppPaths, CaptureTarget, CapturedFrame, OutputNamer, Settings, capture_screenshot,
+    save_screenshot,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SavedCapture {
@@ -26,12 +29,33 @@ impl fmt::Display for ScreenshotError {
 
 impl std::error::Error for ScreenshotError {}
 
+impl From<crate::CaptureError> for ScreenshotError {
+    fn from(error: crate::CaptureError) -> Self {
+        screenshot_error(error)
+    }
+}
+
 pub fn capture_and_save(
     target: &CaptureTarget,
     settings: &Settings,
     paths: &AppPaths,
 ) -> Result<SavedCapture, ScreenshotError> {
-    let frame = capture_screenshot(target).map_err(screenshot_error)?;
+    // The overlay's still picture when there is one: the user framed those
+    // pixels, and the desktop may have changed since.
+    let frame = match crate::frozen::take_frozen_crop(target) {
+        Some(frame) => frame,
+        None => capture_screenshot(target).map_err(screenshot_error)?,
+    };
+    save_capture(frame, target, settings, paths)
+}
+
+/// Names, encodes and writes an already-grabbed frame.
+pub fn save_capture(
+    frame: CapturedFrame,
+    target: &CaptureTarget,
+    settings: &Settings,
+    paths: &AppPaths,
+) -> Result<SavedCapture, ScreenshotError> {
     let process_name = match target {
         CaptureTarget::Window { process_name, .. } => process_name.as_str(),
         CaptureTarget::Region(_) => "Screen",

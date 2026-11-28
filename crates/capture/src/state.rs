@@ -10,6 +10,16 @@ pub enum CaptureCommand {
     ToggleGif,
     TogglePause,
     Cancel,
+    /// A screenshot of the whole display under the pointer, no overlay.
+    CaptureDisplay,
+    /// A screenshot of the window under the pointer, no overlay.
+    CaptureWindowUnderPointer,
+    /// Throw the running take away and record the same target again.
+    Restart,
+    /// Throw the running take away and go back to idle.
+    Discard,
+    /// Finish whatever recording is running; cancels a countdown.
+    Stop,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

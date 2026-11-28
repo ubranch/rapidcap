@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fmt,
     fs::{self, File},
     io::Write,
@@ -45,6 +46,15 @@ pub struct Settings {
     /// before the key existed.
     #[serde(default = "hide_panel_default")]
     pub hide_panel_while_capturing: bool,
+    /// Whether a small card appears in the corner after a capture is saved.
+    /// Absent reads as on.
+    #[serde(default = "show_toast_default")]
+    pub show_capture_toast: bool,
+    /// Rebound global shortcuts, keyed by command id (`capture-region`), each
+    /// a `global-hotkey` chord string such as `control+shift+KeyR`. Only the
+    /// commands moved off their default are stored; absent means defaults.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shortcuts: BTreeMap<String, String>,
     /// Hotkeys were stored here and never registered from here.
     ///
     /// The chords the app actually binds live in `hotkey_specs`, and the copy
@@ -87,6 +97,7 @@ impl Default for Settings {
                 png_to_jpeg_threshold_bytes: 2_097_152,
                 jpeg_quality: 90,
                 copy_to_clipboard: true,
+                after: ScreenshotAfter::Copy,
             },
             video: VideoSettings {
                 fps: 30,
@@ -107,6 +118,8 @@ impl Default for Settings {
             },
             countdown_seconds: 5,
             hide_panel_while_capturing: true,
+            show_capture_toast: true,
+            shortcuts: BTreeMap::new(),
             hotkeys: Retired,
         }
     }
@@ -260,6 +273,33 @@ pub struct ScreenshotSettings {
     /// off for everyone who already had the app.
     #[serde(default = "copy_to_clipboard_default")]
     pub copy_to_clipboard: bool,
+    /// What happens once a screenshot is saved. Absent in files written before
+    /// the editor existed, which only ever copied.
+    #[serde(default)]
+    pub after: ScreenshotAfter,
+}
+
+impl ScreenshotSettings {
+    /// Whether the finished screenshot goes on the clipboard. "Open editor"
+    /// alone leaves it off: the edited export is what gets copied.
+    pub fn copies(&self) -> bool {
+        self.copy_to_clipboard && self.after != ScreenshotAfter::OpenEditor
+    }
+
+    /// Whether the finished screenshot opens in the editor.
+    pub fn opens_editor(&self) -> bool {
+        self.after != ScreenshotAfter::Copy
+    }
+}
+
+/// The post-screenshot action. The file is saved in every case.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenshotAfter {
+    #[default]
+    Copy,
+    OpenEditor,
+    CopyAndEdit,
 }
 
 fn copy_to_clipboard_default() -> bool {
@@ -267,6 +307,10 @@ fn copy_to_clipboard_default() -> bool {
 }
 
 fn hide_panel_default() -> bool {
+    true
+}
+
+fn show_toast_default() -> bool {
     true
 }
 
@@ -501,6 +545,46 @@ mod tests {
             !written.contains("hotkeys"),
             "hotkeys were written back: {written}"
         );
+    }
+
+    #[test]
+    fn screenshot_after_round_trips_and_drives_copy_and_editor() {
+        let mut shot = Settings::default().screenshot;
+        assert!(shot.copies() && !shot.opens_editor());
+        shot.after = ScreenshotAfter::OpenEditor;
+        assert!(!shot.copies() && shot.opens_editor());
+        shot.after = ScreenshotAfter::CopyAndEdit;
+        assert!(shot.copies() && shot.opens_editor());
+        let json = serde_json::to_string(&shot).unwrap();
+        assert!(json.contains(r#""after":"copy_and_edit""#), "{json}");
+        assert_eq!(
+            serde_json::from_str::<ScreenshotSettings>(&json).unwrap(),
+            shot
+        );
+    }
+
+    /// A file written before shortcuts and the toast existed loads with both
+    /// at their defaults, and a default save writes no `shortcuts` key.
+    #[test]
+    fn a_file_without_shortcuts_or_toast_keys_loads_as_defaults() {
+        let mut value = serde_json::to_value(Settings::default()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        assert!(!object.contains_key("shortcuts"));
+        object.remove("show_capture_toast");
+        let settings: Settings = serde_json::from_value(value).unwrap();
+        assert_eq!(settings, Settings::default());
+    }
+
+    #[test]
+    fn rebound_shortcuts_round_trip() {
+        let settings = Settings {
+            show_capture_toast: false,
+            shortcuts: BTreeMap::from([("capture-region".into(), "control+shift+KeyR".into())]),
+            ..Settings::default()
+        };
+        let written = serde_json::to_string(&settings).unwrap();
+        let read: Settings = serde_json::from_str(&written).unwrap();
+        assert_eq!(read, settings);
     }
 
     #[test]

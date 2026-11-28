@@ -27,16 +27,13 @@ pub fn save_screenshot(
     }
 
     let mut encoded = Vec::new();
-    // zlib level 3, not the default 6. Measured on a 2880x1800 desktop
-    // screenshot: 78 ms instead of 236 ms, for a file 3% larger. The user
-    // waits on this between the click and the saved notice.
-    PngEncoder::new_with_quality(
-        &mut encoded,
-        CompressionType::Level(3),
-        FilterType::Adaptive,
-    )
-    .write_image(rgba, width, height, ExtendedColorType::Rgba8)
-    .map_err(ImageFileError::encode)?;
+    // zlib level 1 with the Sub filter. Encode only, 2560x1440 synthetic
+    // desktop, release (`screenshot_pipeline_timings`): 6 ms / 407 KB, against
+    // 27 ms / 260 KB for level 3 adaptive. `Fast` saves 2 ms more but doubles
+    // the file. The user waits on this between the click and the file.
+    PngEncoder::new_with_quality(&mut encoded, CompressionType::Level(1), FilterType::Sub)
+        .write_image(rgba, width, height, ExtendedColorType::Rgba8)
+        .map_err(ImageFileError::encode)?;
 
     let final_path = if encoded.len() > png_to_jpeg_threshold_bytes {
         encoded.clear();

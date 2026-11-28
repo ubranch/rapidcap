@@ -12,16 +12,15 @@
 //! lands its tile paints the placeholder tone the design specifies, which is
 //! also what a tile whose file cannot be read keeps forever - see [`crate::thumbs`].
 //!
-//! Delete goes to the Recycle Bin, and that is what makes a single click with
-//! no confirmation the right shape: the undo is the shell's, it is one keypress
-//! away, and a modal in front of every delete is a modal in front of the one
-//! action this screen exists to make quick.
+//! Delete goes to the Recycle Bin, behind one inline "Delete?" on the tile: a
+//! single stray click on a hover button should not cost a capture, and an
+//! inline Yes/No is one more click, not a modal in front of the grid. Ctrl and
+//! Shift click build a selection; the Delete key asks once for all of it.
 //!
-//! Copy, Show in folder and Delete are mouse-only. They appear on hover, which
-//! is what the design asks for, and the alternative - four tab stops per tile
-//! across thirty tiles - would be a worse screen for the keyboard than the one
-//! that sends it to the folder. The tile itself is a tab stop and opens the
-//! file, and Delete removes the focused one.
+//! Copy, Show in folder and Delete appear on hover. The tile itself is a tab
+//! stop and opens the file, and the Delete key asks about the focused one.
+//! The search box above the grid filters by file name as you type; Escape
+//! clears it before it backs out of the screen.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -30,9 +29,9 @@ use std::time::SystemTime;
 use chrono::{DateTime, Datelike as _, Local};
 use gpui::{
     Animation, AnimationExt as _, AnyElement, ClickEvent, Context, ElementId, Entity, FocusHandle,
-    FontWeight, IntoElement, ObjectFit, ParentElement as _, Render, Role, ScrollHandle,
-    SharedString, StyledImage as _, Window, div, ease_out_quint, img, linear_color_stop,
-    linear_gradient, prelude::*,
+    FontWeight, IntoElement, KeyDownEvent, Keystroke, Modifiers, ObjectFit, ParentElement as _,
+    Render, Role, ScrollHandle, SharedString, StyledImage as _, Window, div, ease_out_quint, img,
+    point, prelude::*, rgba,
 };
 use rapidcap_capture::{CaptureCommand, CaptureEvent, write_clipboard_file};
 
@@ -45,7 +44,7 @@ use crate::preview::{self, PreviewEvent};
 use crate::settings_view::command_name;
 use crate::theme;
 use crate::thumbs::{self, Thumb};
-use crate::window::middle_trim;
+use crate::window::{EscapeAction, middle_trim};
 
 /// How many tiles the grid will draw.
 ///
@@ -56,52 +55,56 @@ const RECENT: usize = 60;
 
 const COLUMNS: usize = 3;
 
-/// Filter chips. Same height as a select in settings, and the same pill.
-const CHIP_H: f32 = 30.0;
-const CHIP_PX: f32 = 12.0;
-const CHIP_GAP: f32 = 6.0;
+/// The segmented filter track: 24px slots inside a 2px inset, like the Mac's
+/// `.segmented` picker. The track is one capsule, not four separate pills.
+const SEG_SLOT_H: f32 = 24.0;
+const SEG_PAD: f32 = 2.0;
+const SEG_SLOT_PX: f32 = 10.0;
+const HEADER_H: f32 = SEG_SLOT_H + 2.0 * SEG_PAD;
+/// The Mac's grid spacing, both ways, and the filter row's gap above it.
+const GRID_GAP: f32 = 10.0;
 
-const THUMB_H: f32 = 72.0;
-/// A tile, edge to edge, including its border.
+const THUMB_H: f32 = 92.0;
+/// A tile, edge to edge. Borderless glass, so thumb and meta are the whole of it.
 ///
-/// Pinned rather than left to the two text lines, because the window's height
-/// is three of these plus the chrome: if a font substitution grew the name line
-/// by two pixels, the third row would hang six pixels below the bottom edge of
-/// a window that cannot resize. Each line gets an explicit line height for the
-/// same reason, and the two agree - see [`crate::theme::GALLERY_H`].
-pub const TILE_H: f32 = 118.0;
-/// The name line, and the timestamp under it. 11px and 10px text at the ratio a
-/// browser would have given the mockup.
-const NAME_LINE: f32 = 13.0;
-const WHEN_LINE: f32 = 12.0;
-/// The gradient the design specifies for an unloaded tile, in degrees.
-const THUMB_ANGLE: f32 = 140.0;
-/// Tile radius, and the inset of the two badges from the thumbnail's corners.
-const BADGE_INSET: f32 = 6.0;
-const BADGE_H: f32 = 18.0;
-const BADGE_PX: f32 = 6.0;
-const META_PT: f32 = 7.0;
-const META_PX: f32 = 8.0;
-const META_PB: f32 = 8.0;
-const META_GAP: f32 = 4.0;
+/// Pinned rather than left to the two text lines, so a font substitution that
+/// grows a line cannot push the timestamp out of the tile. Each line gets an
+/// explicit line height for the same reason.
+pub const TILE_H: f32 = 135.0;
+/// The name line, and the timestamp under it: 11.5px and 10.5px text.
+const NAME_LINE: f32 = 14.0;
+const WHEN_LINE: f32 = 13.0;
+/// Kind badge: inset from the thumbnail's top-left corner, and its capsule.
+const BADGE_INSET: f32 = 5.0;
+const BADGE_H: f32 = 14.0;
+const BADGE_PX: f32 = 5.0;
+const META_PY: f32 = 7.0;
+const META_PX: f32 = 9.0;
+const META_GAP: f32 = 2.0;
 
 const ACTION: f32 = 28.0;
-const ACTION_GLYPH: f32 = 14.0;
-const ACTION_GAP: f32 = 5.0;
+const ACTION_GLYPH: f32 = 11.0;
+const ACTION_GAP: f32 = 4.0;
 
-/// Characters a tile name can show. A tile is 119px wide, less its border and
-/// 8px of padding on each side: 101px. 11px Segoe UI runs a shade under six
-/// pixels a character, but SF Pro on macOS runs closer to six and a quarter,
-/// and 18 there wrapped the name onto a second line that pushed the timestamp
-/// out of the tile. 16 fits both.
-const NAME_MAX: usize = 16;
+/// Characters a tile name can show. A tile is about 165px wide, less 9px of
+/// padding on each side: 147px. 11.5px text runs about six and a half pixels
+/// a character, so 22 fits with room for wider fonts.
+const NAME_MAX: usize = 22;
 /// What a trim keeps of the tail: `a7Kq.png`, the extension plus the guard.
 const NAME_TAIL: usize = 8;
 
-/// The empty state's ring, and the inset of the hotkey rows inside it.
-const RING: f32 = 44.0;
-const KEYS_PX: f32 = 20.0;
-const KBD: &str = theme::MONO;
+/// The empty state's icon, and the width its hotkey rows stop at.
+const EMPTY_ICON: f32 = 22.0;
+const KEYS_MAX_W: f32 = 220.0;
+const KBD_H: f32 = 18.0;
+
+/// Below this much free space on the capture drive the header warns. Two
+/// gigabytes is a few minutes of video at the bitrates the recorder uses.
+const LOW_DISK: u64 = 2 * 1024 * 1024 * 1024;
+
+/// The inline delete confirm's buttons.
+const CONFIRM_H: f32 = 20.0;
+const CONFIRM_PX: f32 = 8.0;
 
 /// What the gallery knows how to show.
 ///
@@ -130,12 +133,12 @@ impl Kind {
 
     /// The badge in the thumbnail's corner. Upper case in the source rather
     /// than uppercased at the call site: it is a file format, not a label.
-    fn badge(self) -> &'static str {
+    /// The Mac's badge: motion only. A still image needs no label.
+    fn badge(self) -> Option<&'static str> {
         match self {
-            Self::Png => "PNG",
-            Self::Jpg => "JPG",
-            Self::Mp4 => "MP4",
-            Self::Gif => "GIF",
+            Self::Png | Self::Jpg => None,
+            Self::Mp4 => Some("VIDEO"),
+            Self::Gif => Some("GIF"),
         }
     }
 }
@@ -192,6 +195,18 @@ struct Capture {
     thumb: Option<Thumb>,
 }
 
+/// What a pending delete is about to remove.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Confirm {
+    One(PathBuf),
+    Selected,
+}
+
+/// Case-insensitive file-name match; an empty query matches everything.
+fn matches(name: &str, query: &str) -> bool {
+    query.is_empty() || name.to_lowercase().contains(&query.to_lowercase())
+}
+
 pub struct GalleryView {
     controller: Entity<AppController>,
     focus_handle: FocusHandle,
@@ -216,6 +231,18 @@ pub struct GalleryView {
     /// Captures already in the Recycle Bin whose tile is still fading out.
     /// By path, because a delete shifts every index behind it.
     leaving: HashSet<PathBuf>,
+    /// The search box's text, matched against file names.
+    query: String,
+    search_focus: FocusHandle,
+    /// Ctrl/Shift-click selection, by path. Cleared whenever the filter or
+    /// the search changes, so it never holds a tile nobody can see.
+    selected: HashSet<PathBuf>,
+    /// Where a Shift-click range starts.
+    anchor: Option<PathBuf>,
+    /// A delete waiting on its inline Yes.
+    confirm: Option<Confirm>,
+    /// The capture drive has less than [`LOW_DISK`] free.
+    low_disk: bool,
     _controller: gpui::Subscription,
     _saved: gpui::Subscription,
     /// Hears the preview window's deletes, so a capture trashed there fades
@@ -234,6 +261,12 @@ impl GalleryView {
             loaded: false,
             generation: 0,
             leaving: HashSet::new(),
+            query: String::new(),
+            search_focus: cx.focus_handle(),
+            selected: HashSet::new(),
+            anchor: None,
+            confirm: None,
+            low_disk: false,
             _controller: cx.observe(&controller, |_, _, cx| cx.notify()),
             // A capture that lands while the grid is up belongs at the front of
             // it. Guarded on `loaded`, so a folder nobody has opened the
@@ -269,8 +302,11 @@ impl GalleryView {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         cx.spawn(async move |this, cx| {
-            let captures = cx
-                .background_spawn(async move { read_folder(&root, RECENT) })
+            let (captures, low_disk) = cx
+                .background_spawn(async move {
+                    let low = free_space(&root).is_some_and(|free| free < LOW_DISK);
+                    (read_folder(&root, RECENT), low)
+                })
                 .await;
             let wanted: Vec<(PathBuf, SystemTime, Kind)> = captures
                 .iter()
@@ -280,7 +316,11 @@ impl GalleryView {
                 .iter()
                 .map(|(path, modified, _)| thumbs::key(path, *modified))
                 .collect();
-            this.update(cx, |this, cx| {
+            let current = this.update(cx, |this, cx| {
+                // A slower, older scan must not overwrite a newer one.
+                if this.generation != generation {
+                    return false;
+                }
                 // A tile that is fading out stays out: its file is in the
                 // Recycle Bin, and a listing that raced the delete must not
                 // bring it back.
@@ -288,9 +328,21 @@ impl GalleryView {
                     .into_iter()
                     .filter(|capture| !this.leaving.contains(&capture.path))
                     .collect();
+                // A selection must never name a file the list no longer shows:
+                // bulk Delete would trash it unseen.
+                let listed: HashSet<&PathBuf> =
+                    this.captures.iter().map(|capture| &capture.path).collect();
+                this.selected.retain(|path| listed.contains(path));
                 this.loaded = true;
+                this.low_disk = low_disk;
                 cx.notify();
+                true
             })?;
+            // A stale scan must not sweep: its `live` set would drop the
+            // newer listing's thumbnails.
+            if !current {
+                return anyhow::Ok(());
+            }
 
             // The cache is handed to the background and handed back, one
             // capture at a time, so that the main thread gets a turn between
@@ -340,11 +392,124 @@ impl GalleryView {
             return;
         }
         self.filter = filter;
-        // The tile under the pointer is a different tile now, or no tile at
-        // all. Leaving the index behind would open the actions on whatever
-        // happens to land in that slot.
+        self.reset_view(cx);
+    }
+
+    /// After the filter or the search changes: the tile under the pointer is
+    /// a different tile now, or no tile at all, and a selection of tiles that
+    /// may no longer be shown is not one a bulk delete should act on.
+    fn reset_view(&mut self, cx: &mut Context<Self>) {
         self.hovered = None;
+        self.selected.clear();
+        self.anchor = None;
+        self.confirm = None;
         self.scroll.set_offset(gpui::Point::default());
+        cx.notify();
+    }
+
+    /// The captures the current filter and search let through, with their
+    /// index in [`Self::captures`].
+    fn visible(&self) -> Vec<(usize, &Capture)> {
+        self.captures
+            .iter()
+            .enumerate()
+            .filter(|(_, capture)| {
+                self.filter.accepts(capture.kind) && matches(&capture.name, &self.query)
+            })
+            .collect()
+    }
+
+    fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
+        if self.query != query {
+            self.query = query;
+            self.reset_view(cx);
+        }
+    }
+
+    /// A key typed into the search box. Plain text, Backspace, Ctrl+Backspace
+    /// to clear, and Ctrl+V to paste the first line of the clipboard.
+    fn type_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
+        let mods = &keystroke.modifiers;
+        let mut query = self.query.clone();
+        match keystroke.key.as_str() {
+            "backspace" if mods.control => query.clear(),
+            "backspace" => {
+                query.pop();
+            }
+            "v" if mods.control => {
+                let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+                    return;
+                };
+                query.push_str(text.lines().next().unwrap_or_default().trim());
+            }
+            _ if mods.control || mods.alt || mods.platform || mods.function => return,
+            _ => match &keystroke.key_char {
+                Some(text) if !text.chars().any(char::is_control) => query.push_str(text),
+                _ => return,
+            },
+        }
+        self.set_query(query, cx);
+    }
+
+    /// A single click on a tile. Plain selects nothing but sets the Shift
+    /// anchor; Ctrl toggles one; Shift takes the visible run from the anchor.
+    fn select(&mut self, path: &Path, modifiers: Modifiers, cx: &mut Context<Self>) {
+        self.confirm = None;
+        if modifiers.shift
+            && let Some(anchor) = &self.anchor
+        {
+            let order: Vec<PathBuf> = self.visible().iter().map(|(_, c)| c.path.clone()).collect();
+            let from = order.iter().position(|p| p == anchor);
+            let to = order.iter().position(|p| p == path);
+            if let (Some(from), Some(to)) = (from, to) {
+                if !modifiers.control {
+                    self.selected.clear();
+                }
+                self.selected
+                    .extend(order[from.min(to)..=from.max(to)].iter().cloned());
+                cx.notify();
+                return;
+            }
+        }
+        if modifiers.control {
+            if !self.selected.remove(path) {
+                self.selected.insert(path.to_path_buf());
+            }
+        } else {
+            self.selected.clear();
+        }
+        self.anchor = Some(path.to_path_buf());
+        cx.notify();
+    }
+
+    fn ask(&mut self, confirm: Confirm, cx: &mut Context<Self>) {
+        self.confirm = Some(confirm);
+        cx.notify();
+    }
+
+    /// Escape peels one layer: a pending confirm, then the search, then the
+    /// selection. With none of them it goes on to the window, which backs out.
+    fn escape(&mut self, cx: &mut Context<Self>) {
+        if self.confirm.take().is_some() {
+            cx.notify();
+        } else if !self.query.is_empty() {
+            self.set_query(String::new(), cx);
+        } else if !self.selected.is_empty() {
+            self.selected.clear();
+            cx.notify();
+        } else {
+            cx.propagate();
+        }
+    }
+
+    /// The confirmed delete: what [`Confirm`] names, to the Recycle Bin.
+    fn confirmed(&mut self, cx: &mut Context<Self>) {
+        let paths = match self.confirm.take() {
+            Some(Confirm::One(path)) => vec![path],
+            Some(Confirm::Selected) => self.selected.drain().collect(),
+            None => return,
+        };
+        self.delete(paths, cx);
         cx.notify();
     }
 
@@ -393,25 +558,23 @@ impl GalleryView {
         }
     }
 
-    /// Delete to the Recycle Bin, and fade the tile out.
+    /// Delete to the Recycle Bin, and fade the tiles out.
     ///
     /// The tile goes without waiting for a re-listing: the grid reflows under
     /// the pointer either way, and doing it after a short fade rather than
     /// after a round trip to the disk is the difference between a delete and a
     /// delay. A failed delete keeps its tile, which is the only honest answer.
-    fn delete(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(capture) = self.captures.get(index) else {
-            return;
-        };
-        if self.leaving.contains(&capture.path) {
-            return;
+    fn delete(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        for path in paths {
+            if self.leaving.contains(&path) {
+                continue;
+            }
+            if let Err(error) = move_to_trash(&path) {
+                tracing::error!(%error, path = %path.display(), "delete capture");
+                continue;
+            }
+            self.leave(path, cx);
         }
-        if let Err(error) = move_to_trash(&capture.path) {
-            tracing::error!(%error, path = %capture.path.display(), "delete capture");
-            return;
-        }
-        let path = capture.path.clone();
-        self.leave(path, cx);
     }
 
     /// Mark a tile as leaving, and drop it once its fade has run.
@@ -420,6 +583,10 @@ impl GalleryView {
             return;
         }
         self.hovered = None;
+        self.selected.remove(&path);
+        if self.confirm == Some(Confirm::One(path.clone())) {
+            self.confirm = None;
+        }
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(motion::TILE_LEAVE).await;
@@ -508,15 +675,10 @@ fn when_label(modified: SystemTime, now: DateTime<Local>) -> String {
 }
 
 impl Render for GalleryView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Local::now();
         let filter = self.filter;
-        let visible: Vec<(usize, &Capture)> = self
-            .captures
-            .iter()
-            .enumerate()
-            .filter(|(_, capture)| filter.accepts(capture.kind))
-            .collect();
+        let visible = self.visible();
         let empty = self.loaded && visible.is_empty();
 
         div()
@@ -529,15 +691,56 @@ impl Render for GalleryView {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(theme::u(theme::GAP))
-            .p(theme::u(theme::PAD))
-            .child(div().flex().flex_none().gap(theme::u(CHIP_GAP)).children(
-                Filter::ALL.into_iter().map(|choice| {
-                    filter_chip(choice, choice == filter)
-                        .on_click(cx.listener(move |this, _, _, cx| this.choose(choice, cx)))
-                }),
-            ))
-            .children(empty.then(|| self.empty_state(cx)))
+            .gap(theme::u(theme::SPACE_8))
+            .p(theme::u(theme::SPACE_12))
+            .on_action(cx.listener(|this, _: &EscapeAction, _, cx| this.escape(cx)))
+            // A focused tile with no selection handles its own Delete key; a
+            // selection is asked about from anywhere in the gallery.
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "delete" && !this.selected.is_empty() {
+                    cx.stop_propagation();
+                    this.ask(Confirm::Selected, cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .h(theme::u(HEADER_H))
+                    .items_center()
+                    .gap(theme::u(theme::SPACE_8))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .gap(theme::u(SEG_PAD))
+                            .p(theme::u(SEG_PAD))
+                            .rounded_full()
+                            .bg(theme::glass())
+                            .children(Filter::ALL.into_iter().map(|choice| {
+                                filter_chip(choice, choice == filter).on_click(
+                                    cx.listener(move |this, _, _, cx| this.choose(choice, cx)),
+                                )
+                            })),
+                    )
+                    .child(self.search_box(window, cx))
+                    .child(if self.confirm == Some(Confirm::Selected) {
+                        self.bulk_confirm(cx)
+                    } else {
+                        div()
+                            .flex_none()
+                            .text_size(theme::u(theme::TEXT_CAPTION))
+                            .font_weight(FontWeight::MEDIUM)
+                            .font_features(theme::tabular())
+                            .text_color(theme::text_secondary())
+                            // Blank until the first scan lands: "0 captures"
+                            // mid-scan read as an empty folder.
+                            .when(self.loaded, |label| label.child(count_label(visible.len())))
+                            .into_any_element()
+                    }),
+            )
+            .children(self.low_disk.then(low_disk_chip))
+            .children(empty.then(|| self.empty_state(filter, cx)))
             .children((!empty).then(|| {
                 div()
                     .id("gallery-grid")
@@ -547,12 +750,12 @@ impl Render for GalleryView {
                     .track_scroll(&self.scroll)
                     .flex()
                     .flex_col()
-                    .gap(theme::u(theme::GAP))
+                    .gap(theme::u(GRID_GAP))
                     .children(visible.chunks(COLUMNS).map(|row| {
                         div()
                             .flex()
                             .flex_none()
-                            .gap(theme::u(theme::GAP))
+                            .gap(theme::u(GRID_GAP))
                             .children(
                                 row.iter()
                                     .map(|(index, capture)| self.tile(*index, capture, now, cx)),
@@ -579,6 +782,8 @@ impl GalleryView {
         // and no second delete while it fades.
         let leaving = self.leaving.contains(&capture.path);
         let hovered = !leaving && self.hovered == Some(index);
+        let confirming = !leaving && self.confirm == Some(Confirm::One(capture.path.clone()));
+        let selected = self.selected.contains(&capture.path);
         let tile = div()
             .id(("tile", index))
             .accessibility_id(format!("rapidcap.gallery.{index}"))
@@ -594,32 +799,48 @@ impl GalleryView {
             .h(theme::u(TILE_H))
             .overflow_hidden()
             .rounded(theme::u(theme::RADIUS))
-            .bg(theme::bg_card())
-            .border_1()
-            .border_color(theme::border_card())
+            .bg(theme::glass())
+            .when(hovered, |tile| tile.shadow(hover_shadow()))
+            .when(selected, |tile| {
+                tile.border_2().border_color(theme::accent())
+            })
             .when(!leaving, |tile| tile.cursor_pointer())
-            .focus_visible(|style| style.border_color(theme::accent()))
+            .focus_visible(|style| style.border_1().border_color(theme::accent()))
             .when(!leaving, |tile| {
                 tile.on_hover(
                     cx.listener(move |this, hovered: &bool, _, cx| this.hover(index, *hovered, cx)),
                 )
+                // Double-click opens, as on the Mac; a single click selects,
+                // with Ctrl and Shift for more than one. Enter and Space
+                // still open from the keyboard.
                 .on_click({
                     let path = path.clone();
-                    cx.listener(move |this, _, _, cx| this.open(&path, cx))
+                    cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        if event.is_keyboard() || event.click_count() >= 2 {
+                            this.open(&path, cx)
+                        } else {
+                            this.select(&path, event.modifiers(), cx)
+                        }
+                    })
+                })
+                .on_key_down({
+                    let path = path.clone();
+                    cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        if event.keystroke.key == "delete" && this.selected.is_empty() {
+                            cx.stop_propagation();
+                            this.ask(Confirm::One(path.clone()), cx);
+                        }
+                    })
                 })
             })
             .child(
                 div()
                     .relative()
                     .h(theme::u(THUMB_H))
-                    // The gradient is the background, not a fallback: it is
+                    // The flat tone is the background, not a fallback: it is
                     // what a tile shows while its thumbnail is still being
                     // made, and what it keeps if the file cannot be read.
-                    .bg(linear_gradient(
-                        THUMB_ANGLE,
-                        linear_color_stop(theme::thumb_from(), 0.0),
-                        linear_color_stop(theme::thumb_to(), 1.0),
-                    ))
+                    .bg(rgba(0xffffff0d))
                     .children(capture.thumb.as_ref().map(|thumb| {
                         img(thumb.image.clone())
                             .absolute()
@@ -627,54 +848,37 @@ impl GalleryView {
                             .size_full()
                             .object_fit(ObjectFit::Cover)
                     }))
-                    // Both badges step aside while the actions are up. Left in
-                    // place they sat under the action scrim as a dimmed `PNG`
-                    // ghost beside the Copy button.
+                    // The badge steps aside while the actions are up. Left in
+                    // place it sat under the action scrim as a dimmed ghost.
                     .children(
                         capture
-                            .thumb
-                            .as_ref()
-                            .and_then(|thumb| thumb.duration)
-                            .filter(|_| !hovered)
-                            .map(|duration| {
+                            .kind
+                            .badge()
+                            .filter(|_| !hovered && !confirming)
+                            .map(|badge| {
                                 div()
                                     .absolute()
-                                    .right(theme::u(BADGE_INSET))
-                                    .bottom(theme::u(BADGE_INSET))
+                                    .left(theme::u(BADGE_INSET))
+                                    .top(theme::u(BADGE_INSET))
                                     .h(theme::u(BADGE_H))
                                     .px(theme::u(BADGE_PX))
                                     .flex()
                                     .items_center()
-                                    .rounded(theme::u(theme::RADIUS_PILL))
-                                    .bg(theme::thumb_badge())
-                                    .text_size(theme::u(10.0))
+                                    .rounded_full()
+                                    .bg(theme::hud_glass())
+                                    .text_size(theme::u(theme::TEXT_CAPTION))
+                                    .font_weight(FontWeight::BOLD)
                                     .text_color(theme::text_primary())
-                                    .child(thumbs::duration_label(duration))
+                                    .child(badge)
                             }),
                     )
-                    .children((!hovered).then(|| {
-                        div()
-                            .absolute()
-                            .left(theme::u(BADGE_INSET))
-                            .top(theme::u(BADGE_INSET))
-                            .h(theme::u(BADGE_H))
-                            .px(theme::u(BADGE_PX))
-                            .flex()
-                            .items_center()
-                            .rounded(theme::u(theme::RADIUS_PILL))
-                            .bg(theme::thumb_badge())
-                            .text_size(theme::u(9.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text_primary())
-                            .child(capture.kind.badge())
-                    }))
-                    .children(hovered.then(|| self.actions(index, &path, cx))),
+                    .children((hovered && !confirming).then(|| self.actions(index, &path, cx)))
+                    .children(confirming.then(|| self.tile_confirm(index, cx))),
             )
             .child(
                 div()
-                    .pt(theme::u(META_PT))
+                    .py(theme::u(META_PY))
                     .px(theme::u(META_PX))
-                    .pb(theme::u(META_PB))
                     .child(
                         // One line, always. The trim above is sized for the
                         // fonts it was measured against; on anything wider the
@@ -682,7 +886,8 @@ impl GalleryView {
                         // wrapping and shoving the timestamp out of the tile.
                         div()
                             .truncate()
-                            .text_size(theme::u(theme::TEXT_MICRO))
+                            .text_size(theme::u(theme::TEXT_SECONDARY))
+                            .font_weight(FontWeight::MEDIUM)
                             .line_height(theme::u(NAME_LINE))
                             .text_color(theme::text_label())
                             .child(middle_trim(&name, NAME_MAX, NAME_TAIL)),
@@ -690,9 +895,9 @@ impl GalleryView {
                     .child(
                         div()
                             .mt(theme::u(META_GAP))
-                            .text_size(theme::u(theme::TEXT_TINY))
+                            .text_size(theme::u(theme::TEXT_CAPTION))
                             .line_height(theme::u(WHEN_LINE))
-                            .text_color(theme::text_muted())
+                            .text_color(theme::text_secondary())
                             .child(when_label(capture.modified, now)),
                     ),
             );
@@ -713,6 +918,9 @@ impl GalleryView {
     fn actions(&self, index: usize, path: &Path, cx: &mut Context<Self>) -> AnyElement {
         let copy = path.to_path_buf();
         let reveal = path.to_path_buf();
+        let gone = path.to_path_buf();
+        let edit = path.to_path_buf();
+        let image = matches!(Kind::of(path), Some(Kind::Png | Kind::Jpg));
         div()
             .absolute()
             .top_0()
@@ -723,7 +931,7 @@ impl GalleryView {
             .items_center()
             .justify_center()
             .gap(theme::u(ACTION_GAP))
-            .bg(theme::thumb_scrim())
+            .bg(rgba(0x00000059))
             .child(
                 tile_action(("tile-copy", index), t("Copy"), Icon::Copy, false).on_click(
                     cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -732,6 +940,16 @@ impl GalleryView {
                     }),
                 ),
             )
+            .children(image.then(|| {
+                tile_action(("tile-edit", index), t("Edit"), Icon::Pencil, false).on_click(
+                    cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        if let Err(error) = crate::editor::open_editor(&edit, cx) {
+                            tracing::error!(%error, path = %edit.display(), "open editor");
+                        }
+                    }),
+                )
+            }))
             .child(
                 tile_action(
                     ("tile-reveal", index),
@@ -745,14 +963,141 @@ impl GalleryView {
                 })),
             )
             .child(
-                tile_action(("tile-delete", index), t("Delete"), Icon::Delete, true).on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.delete(index, cx);
-                    }),
-                ),
+                tile_action(
+                    ("tile-delete", index),
+                    t("Move to Recycle Bin"),
+                    Icon::Delete,
+                    true,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.ask(Confirm::One(gone.clone()), cx);
+                })),
             )
             .into_any_element()
+    }
+
+    /// "Delete?" Yes / No over the thumbnail, instead of the hover actions.
+    fn tile_confirm(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(theme::u(THUMB_H))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(theme::u(ACTION_GAP))
+            .bg(rgba(0x000000a6))
+            .child(
+                div()
+                    .text_size(theme::u(theme::TEXT_CAPTION))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text_primary())
+                    .child(t("Delete?")),
+            )
+            .child(self.confirm_buttons(("tile-yes", index), ("tile-no", index), cx))
+            .into_any_element()
+    }
+
+    /// "Delete 3?" Yes / No in the header, for a selection.
+    fn bulk_confirm(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(theme::u(ACTION_GAP))
+            .child(
+                div()
+                    .text_size(theme::u(theme::TEXT_CAPTION))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text_primary())
+                    .child(t("Delete {n}?").replace("{n}", &self.selected.len().to_string())),
+            )
+            .child(self.confirm_buttons(("bulk-yes", 0), ("bulk-no", 0), cx))
+            .into_any_element()
+    }
+
+    fn confirm_buttons(
+        &self,
+        yes: (&'static str, usize),
+        no: (&'static str, usize),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .gap(theme::u(ACTION_GAP))
+            .child(confirm_button(yes, t("Yes"), true).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.confirmed(cx);
+                },
+            )))
+            .child(confirm_button(no, t("No"), false).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.confirm = None;
+                    cx.notify();
+                },
+            )))
+    }
+
+    /// Type-to-search over file names. Not a full text field: no caret
+    /// movement or selection, which a box this short does not need.
+    fn search_box(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.search_focus.is_focused(window);
+        div()
+            .id("gallery-search")
+            .accessibility_id("rapidcap.gallery.search")
+            .track_focus(&self.search_focus)
+            .tab_stop(true)
+            .role(Role::SearchInput)
+            .aria_label(t("Search captures"))
+            .flex_1()
+            .min_w_0()
+            .h(theme::u(HEADER_H))
+            .px(theme::u(SEG_SLOT_PX))
+            .flex()
+            .items_center()
+            .gap(theme::u(1.0))
+            .overflow_hidden()
+            .rounded_full()
+            .bg(theme::glass())
+            .cursor_text()
+            .border_1()
+            .border_color(if focused {
+                theme::accent()
+            } else {
+                gpui::transparent_black()
+            })
+            .text_size(theme::u(theme::TEXT_CAPTION))
+            .on_click(
+                cx.listener(|this, _: &ClickEvent, window, cx| this.search_focus.focus(window, cx)),
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.type_key(&event.keystroke, cx);
+            }))
+            .child(if self.query.is_empty() {
+                div()
+                    .truncate()
+                    .text_color(theme::text_secondary())
+                    .child(t("Search"))
+            } else {
+                div()
+                    .truncate()
+                    .text_color(theme::text_label())
+                    .child(self.query.clone())
+            })
+            .children(focused.then(|| {
+                div()
+                    .flex_none()
+                    .w(gpui::px(1.0))
+                    .h(theme::u(12.0))
+                    .bg(theme::text_primary())
+            }))
     }
 
     /// What the folder says before anything has been captured into it.
@@ -760,8 +1105,13 @@ impl GalleryView {
     /// Recessed, because it is a container with nothing in it rather than a
     /// card that can be pressed, and it spends its space teaching the three
     /// hotkeys rather than apologising for being empty.
-    fn empty_state(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// What the grid says before there is anything to show. Two cases: no
+    /// captures at all, which teaches the hotkeys, and a filter that hides
+    /// every capture there is, which says so instead.
+    fn empty_state(&self, filter: Filter, cx: &mut Context<Self>) -> AnyElement {
         let folder = home_relative(&self.controller.read(cx).paths().capture_root);
+        let filtered =
+            (filter != Filter::All || !self.query.is_empty()) && !self.captures.is_empty();
         // The three the design lists, in its order: the two screenshots and the
         // video. Straight off the same table the panel reads, so a chord the
         // machine could not register is not taught here as if it worked.
@@ -770,67 +1120,64 @@ impl GalleryView {
             CaptureCommand::CaptureActiveWindow,
             CaptureCommand::ToggleVideo,
         ];
-        // Fills the body and centres its content. Sized to its content it
-        // stopped two thirds of the way down a window sized for three rows of
-        // tiles, and left a dead band of background under it.
+        // Fills the body and centres its content, so no dead band of
+        // background is left under it.
         div()
             .flex_1()
             .flex()
             .flex_col()
+            .items_center()
             .justify_center()
-            .px(theme::u(18.0))
-            .py(theme::u(22.0))
+            .gap(theme::u(4.0))
+            .px(theme::u(16.0))
+            .py(theme::u(10.0))
             .rounded(theme::u(theme::RADIUS))
-            .bg(theme::bg_well())
-            .shadow(theme::recessed())
+            .bg(theme::glass())
             .child(
-                div()
-                    .size(theme::u(RING))
-                    .mx_auto()
-                    .mb(theme::u(12.0))
-                    .rounded(theme::u(theme::RADIUS_PILL))
-                    .border_3()
-                    .border_color(theme::bg_pill_off()),
+                if filtered {
+                    Icon::Filter
+                } else {
+                    Icon::Viewfinder
+                }
+                .element(theme::u(EMPTY_ICON), theme::text_secondary()),
             )
             .child(
                 div()
-                    .mb(theme::u(6.0))
-                    .text_center()
-                    .text_size(theme::u(theme::TEXT_BODY))
+                    .mt(theme::u(2.0))
+                    .text_size(theme::u(theme::TEXT_HEADING))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text_label())
-                    .child(t("No captures yet")),
+                    .child(if filtered {
+                        t("No captures match this filter")
+                    } else {
+                        t("No captures yet")
+                    }),
             )
-            // The sentence, then the folder on a line of its own. Run together
-            // the path broke at whichever separator the width ran out on.
-            .child(
+            .children((!filtered).then(|| {
+                // Head-truncated on the Mac; one line here, clipped at the end.
                 div()
-                    .text_center()
-                    .text_size(theme::u(theme::TEXT_MICRO))
-                    .line_height(theme::u(theme::TEXT_MICRO * 1.6))
-                    .text_color(theme::text_muted())
-                    .child(t("Every capture is saved to"))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_color(theme::text_label())
-                            .child(folder),
-                    ),
-            )
-            .child(
+                    .max_w_full()
+                    .truncate()
+                    .text_size(theme::u(theme::TEXT_CAPTION))
+                    .text_color(theme::text_secondary())
+                    .child(format!("{} {folder}", t("Saved to")))
+            }))
+            .children((!filtered).then(|| {
                 div()
-                    .mt(theme::u(14.0))
+                    .mt(theme::u(6.0))
+                    .w_full()
+                    .max_w(theme::u(KEYS_MAX_W))
                     .flex()
                     .flex_col()
-                    .gap(theme::u(4.0))
+                    .gap(theme::u(3.0))
                     .children(taught.into_iter().filter_map(|command| {
                         let binding = shortcut_label(command)?;
                         // The action on the left, the chord on the right. The
                         // spec's own label is the chord again, so a row built
                         // from it read `⌥E … ⌥E`.
                         Some(key_row(command_name(command).into(), binding))
-                    })),
-            )
+                    }))
+            }))
             .into_any_element()
     }
 }
@@ -855,7 +1202,7 @@ pub(crate) fn home_relative(path: &Path) -> String {
 }
 
 fn filter_chip(filter: Filter, on: bool) -> gpui::Stateful<gpui::Div> {
-    let mut chip = div()
+    let chip = div()
         .id(filter.id())
         .accessibility_id(format!("rapidcap.{}", filter.id()))
         .key_context("RapidCapFilter")
@@ -865,33 +1212,121 @@ fn filter_chip(filter: Filter, on: bool) -> gpui::Stateful<gpui::Div> {
         .aria_label(filter.label())
         .aria_selected(on)
         .aria_keyshortcuts("Enter Space")
-        .h(theme::u(CHIP_H))
-        .px(theme::u(CHIP_PX))
+        .h(theme::u(SEG_SLOT_H))
+        .px(theme::u(SEG_SLOT_PX))
         .flex()
         .flex_none()
         .items_center()
-        .rounded(theme::u(theme::RADIUS_PILL))
-        .border_1()
-        .text_size(theme::u(theme::TEXT_SMALL))
+        .rounded_full()
+        .text_size(theme::u(theme::TEXT_CAPTION))
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
-        .focus_visible(|style| style.border_color(theme::accent()));
+        .focus_visible(|style| style.border_1().border_color(theme::accent()));
     // One `hover` call per element: GPUI panics on a second, so the on state
     // picks its own rather than layering a second rule over the off one.
-    if on {
-        chip = chip
-            .bg(theme::accent_fill())
-            .border_color(theme::accent_edge())
-            .text_color(theme::accent_text())
-            .hover(|style| style.bg(theme::accent_pill()));
+    let chip = if on {
+        chip.bg(theme::glass_hover())
+            .text_color(theme::text_primary())
     } else {
-        chip = chip
-            .bg(theme::bg_card())
-            .border_color(theme::border_card())
-            .text_color(theme::text_pill())
-            .hover(|style| style.bg(theme::bg_hover()));
-    }
+        chip.text_color(theme::text_secondary())
+            .hover(|style| style.bg(theme::glass()))
+    };
     chip.child(filter.label())
+}
+
+/// "12 captures", or "1 capture": what the current filter shows.
+fn count_label(n: usize) -> String {
+    if n == 1 {
+        t("1 capture").to_owned()
+    } else {
+        format!("{n} {}", t("captures"))
+    }
+}
+
+/// The Mac's lift under a hovered tile: 22% black, 12 blur, 5 down.
+fn hover_shadow() -> Vec<gpui::BoxShadow> {
+    vec![gpui::BoxShadow {
+        color: rgba(0x00000038).into(),
+        offset: point(theme::u(0.0), theme::u(5.0)),
+        blur_radius: theme::u(12.0),
+        spread_radius: theme::u(0.0),
+        inset: false,
+    }]
+}
+
+fn confirm_button(
+    id: (&'static str, usize),
+    label: &'static str,
+    danger: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let (bg, hover_bg) = if danger {
+        (theme::danger(), theme::danger_hover())
+    } else {
+        (theme::thumb_action(), theme::thumb_action_hover())
+    };
+    div()
+        .id(id)
+        .accessibility_id(format!("rapidcap.{}.{}", id.0, id.1))
+        .focusable()
+        .tab_stop(true)
+        .role(Role::Button)
+        .aria_label(label)
+        .h(theme::u(CONFIRM_H))
+        .px(theme::u(CONFIRM_PX))
+        .flex()
+        .items_center()
+        .rounded_full()
+        .bg(bg)
+        .cursor_pointer()
+        .text_size(theme::u(theme::TEXT_CAPTION))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::text_primary())
+        .hover(move |style| style.bg(hover_bg))
+        .focus_visible(|style| style.border_1().border_color(theme::accent()))
+        .child(label)
+}
+
+pub(crate) fn low_disk_chip() -> gpui::Stateful<gpui::Div> {
+    div()
+        .id("low-disk")
+        .accessibility_id("rapidcap.gallery.low-disk")
+        .flex()
+        .flex_none()
+        .self_start()
+        .items_center()
+        .gap(theme::u(4.0))
+        .h(theme::u(CONFIRM_H))
+        .px(theme::u(CONFIRM_PX))
+        .rounded_full()
+        .bg(theme::warn_fill())
+        .text_size(theme::u(theme::TEXT_CAPTION))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::warn_text())
+        .role(Role::Status)
+        .child(Icon::Warning.element(theme::u(10.0), theme::warn()))
+        .child(t("Low disk space"))
+}
+
+/// Bytes free to this user on the drive holding `path`, or on its nearest
+/// existing ancestor (the capture folder may not exist yet).
+#[cfg(windows)]
+pub(crate) fn free_space(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows::core::PCWSTR;
+
+    let dir = path.ancestors().find(|dir| dir.is_dir())?;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free = 0u64;
+    // SAFETY: `wide` is NUL-terminated and outlives the call; `free` is a
+    // valid out pointer; the two totals are optional and left null.
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free), None, None) }.ok()?;
+    Some(free)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn free_space(_path: &Path) -> Option<u64> {
+    None
 }
 
 pub(crate) fn tile_action(
@@ -943,18 +1378,22 @@ fn key_row(label: String, binding: String) -> impl IntoElement {
         .items_center()
         .justify_between()
         .gap(theme::u(10.0))
-        .px(theme::u(KEYS_PX))
-        .text_size(theme::u(theme::TEXT_MICRO))
-        .text_color(theme::text_muted())
-        .child(div().child(label))
         .child(
             div()
+                .text_size(theme::u(theme::TEXT_CAPTION))
+                .text_color(theme::text_secondary())
+                .child(label),
+        )
+        .child(
+            div()
+                .h(theme::u(KBD_H))
                 .px(theme::u(6.0))
-                .py(theme::u(3.0))
-                .rounded(theme::u(4.0))
-                .bg(theme::bg_hover())
-                .font_family(KBD)
-                .text_size(theme::u(theme::TEXT_TINY))
+                .flex()
+                .items_center()
+                .rounded_full()
+                .bg(rgba(0xffffff14))
+                .text_size(theme::u(theme::TEXT_CAPTION))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::text_label())
                 .child(binding),
         )
@@ -1133,6 +1572,89 @@ mod tests {
         }
     }
 
+    #[test]
+    fn search_matches_names_case_insensitively() {
+        assert!(matches("Screenshot 2026.png", ""));
+        assert!(matches("Screenshot 2026.png", "shot 20"));
+        assert!(matches("Screenshot 2026.png", "SCREEN"));
+        assert!(!matches("Screenshot 2026.png", "clip"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn free_space_reads_the_drive_of_a_missing_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(free_space(&dir.path().join("not/yet")).is_some_and(|free| free > 0));
+    }
+
+    #[gpui::test]
+    fn search_selection_and_escape_peel_in_order(cx: &mut gpui::TestAppContext) {
+        let documents = tempfile::tempdir().unwrap();
+        let (mut cx, view, root) = open(cx, documents.path());
+        for name in ["alpha.png", "beta.png", "Alpha clip.mp4"] {
+            write(&root, name);
+        }
+        view.update(&mut cx, |view, cx| view.reload(cx));
+        cx.run_until_parked();
+
+        let names = |view: &GalleryView| -> Vec<String> {
+            let mut names: Vec<String> = view
+                .visible()
+                .iter()
+                .map(|(_, c)| c.name.to_string())
+                .collect();
+            names.sort();
+            names
+        };
+        view.update(&mut cx, |view, cx| view.set_query("ALPHA".into(), cx));
+        assert_eq!(
+            view.read_with(&cx, |view, _| names(view)),
+            ["Alpha clip.mp4", "alpha.png"]
+        );
+        view.update(&mut cx, |view, cx| view.choose(Filter::Images, cx));
+        assert_eq!(view.read_with(&cx, |view, _| names(view)), ["alpha.png"]);
+        view.update(&mut cx, |view, cx| view.choose(Filter::All, cx));
+
+        // Shift takes the run between anchor and click; Ctrl toggles one.
+        let order: Vec<PathBuf> = view.read_with(&cx, |view, _| {
+            view.visible().iter().map(|(_, c)| c.path.clone()).collect()
+        });
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        view.update(&mut cx, |view, cx| {
+            view.select(&order[0], Modifiers::default(), cx);
+            view.select(&order[1], shift, cx);
+        });
+        assert_eq!(view.read_with(&cx, |view, _| view.selected.len()), 2);
+        view.update(&mut cx, |view, cx| view.select(&order[0], ctrl, cx));
+        assert_eq!(view.read_with(&cx, |view, _| view.selected.len()), 1);
+
+        // Escape: confirm first, then the search, then the selection.
+        view.update(&mut cx, |view, cx| {
+            view.ask(Confirm::Selected, cx);
+            view.escape(cx);
+        });
+        let (confirm, query, selected) = view.read_with(&cx, |view, _| {
+            (
+                view.confirm.clone(),
+                view.query.clone(),
+                view.selected.len(),
+            )
+        });
+        assert_eq!((confirm, query.as_str(), selected), (None, "ALPHA", 1));
+        view.update(&mut cx, |view, cx| view.escape(cx));
+        // Clearing the search also clears the selection it was made under.
+        let (query, selected) =
+            view.read_with(&cx, |view, _| (view.query.clone(), view.selected.len()));
+        assert_eq!((query.as_str(), selected), ("", 0));
+    }
+
     #[gpui::test]
     async fn a_readable_capture_gets_a_thumbnail_and_a_stale_one_is_dropped(
         cx: &mut gpui::TestAppContext,
@@ -1222,7 +1744,7 @@ mod tests {
         assert_eq!(hovered, None, "no actions on a leaving tile");
 
         // A delete that races the fade is ignored, not repeated.
-        view.update(&mut cx, |view, cx| view.delete(0, cx));
+        view.update(&mut cx, |view, cx| view.delete(vec![gone.clone()], cx));
         assert!(gone.is_file(), "no second trip to the Recycle Bin");
 
         cx.executor().advance_clock(crate::motion::TILE_LEAVE);
@@ -1253,19 +1775,26 @@ mod tests {
     }
 
     #[test]
-    fn three_rows_of_tiles_fit_the_window_exactly() {
-        // The window cannot resize, so this is not a layout preference: a tile
-        // one pixel taller than its parts is a third row hanging over the
-        // bottom edge with nothing under it.
-        let meta = META_PT + NAME_LINE + META_GAP + WHEN_LINE + META_PB;
-        assert_eq!(THUMB_H + meta + 2.0, TILE_H, "thumbnail, meta, and border");
+    fn a_tile_is_its_thumbnail_and_its_two_lines() {
+        // Fixed height, so the parts must add up: a tile shorter than them
+        // clips the timestamp.
+        let meta = META_PY + NAME_LINE + META_GAP + WHEN_LINE + META_PY;
+        assert_eq!(THUMB_H + meta, TILE_H, "thumbnail and meta");
+    }
 
-        let rows = 3.0 * TILE_H + 2.0 * theme::GAP;
-        let body = theme::PAD + CHIP_H + theme::GAP + rows + theme::PAD;
-        assert_eq!(
-            theme::TITLEBAR_H + body,
-            theme::GALLERY_H,
-            "titlebar, filters, three rows"
+    #[test]
+    fn the_window_matches_the_mac_and_shows_two_full_rows() {
+        // 540 x 460 like the Mac. The grid scrolls, so the third row may be
+        // cut; two full rows under the filter row must still fit.
+        assert_eq!(theme::GALLERY_H, 460.0);
+        let rows = 2.0 * TILE_H + GRID_GAP;
+        let s = theme::SPACE_12;
+        let body = s + HEADER_H + theme::SPACE_8 + rows + s;
+        assert!(theme::TITLEBAR_H + body <= theme::GALLERY_H);
+        let width = theme::GALLERY_W - 2.0 * s - 2.0 * GRID_GAP;
+        assert!(
+            (width / COLUMNS as f32 - 165.0).abs() < 1.0,
+            "tile ~165 wide"
         );
     }
 

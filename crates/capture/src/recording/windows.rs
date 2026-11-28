@@ -1,4 +1,5 @@
-//! Recording on Windows: Desktop Duplication into NVENC.
+//! Recording on Windows: Desktop Duplication into NVENC, with system audio
+//! from WASAPI loopback (see `loopback.rs`).
 
 use std::{
     fs,
@@ -14,14 +15,11 @@ use crate::{CaptureKind, PhysicalRegion, Settings};
 
 pub(super) const FFMPEG_EXE: &str = "ffmpeg.exe";
 
-/// The one DirectShow device that hears what the speakers are playing.
+/// The virtual DirectShow driver that system audio used to come through.
 ///
-/// Windows has no loopback capture endpoint of its own that FFmpeg can open, so
-/// system audio comes through this virtual driver or not at all. It follows
-/// whatever the default playback device is, which is why the menu offers system
-/// audio as on or off rather than as a list: there is nothing here to choose
-/// between, and offering the speakers by name would offer devices FFmpeg cannot
-/// open.
+/// System audio is WASAPI loopback now, but a machine that still has this
+/// driver lists it as a microphone. It is kept out of that list: picking it
+/// would record the speakers twice.
 pub(super) const LOOPBACK: &str = "virtual-audio-capturer";
 
 /// Nothing beyond `PATH`: a Windows process inherits the machine and user
@@ -169,10 +167,13 @@ fn parse_devices(listing: &str) -> Vec<String> {
         .collect()
 }
 
+/// `loopback` is the pipe a running [`super::loopback::Loopback`] writes the
+/// system audio to, or `None` when system audio is off or unavailable.
 pub(super) fn ffmpeg_args(
     kind: CaptureKind,
     source: &CaptureSource,
     settings: &Settings,
+    loopback: Option<&str>,
     output: &Path,
 ) -> Vec<String> {
     let mut args = vec![
@@ -190,32 +191,47 @@ pub(super) fn ffmpeg_args(
     // A soundtrack is one or two real inputs, so they have to be declared
     // before the filtergraph and their codec after the output options. Every
     // part is skipped together: half an audio pipeline makes FFmpeg map a
-    // stream that does not exist. Skipping it is also the only recourse when
-    // the loopback driver is not installed, which otherwise fails the whole
-    // recording on an input the user never asked for.
+    // stream that does not exist.
     //
     // Loopback first when both are on, so the input indices are stable: a
     // microphone-only recording has its microphone at 0, and a recording with
     // system audio has it at 1.
-    let mut sources: Vec<&str> = Vec::new();
+    let mut sources: Vec<Vec<String>> = Vec::new();
     if kind == CaptureKind::Video {
-        if settings.audio.enabled {
-            sources.push(LOOPBACK);
+        if let Some(pipe) = loopback.filter(|_| settings.audio.enabled) {
+            // Raw PCM carries no timestamps, so FFmpeg counts them from zero
+            // at the first sample. The loopback starts writing when FFmpeg
+            // opens the pipe and pads silence to wall time, which keeps it
+            // level with `ddagrab` starting in the same run.
+            sources.push(vec![
+                "-f".into(),
+                super::loopback::SAMPLE_FORMAT.into(),
+                "-ar".into(),
+                super::loopback::SAMPLE_RATE.to_string(),
+                "-ch_layout".into(),
+                "stereo".into(),
+                "-thread_queue_size".into(),
+                "1024".into(),
+                "-i".into(),
+                pipe.into(),
+            ]);
         }
-        sources.extend(settings.audio.microphone.as_deref());
+        if let Some(microphone) = settings.audio.microphone.as_deref() {
+            sources.push(vec![
+                "-f".into(),
+                "dshow".into(),
+                "-thread_queue_size".into(),
+                "1024".into(),
+                "-audio_buffer_size".into(),
+                "80".into(),
+                "-i".into(),
+                format!("audio={microphone}"),
+            ]);
+        }
     }
     let with_audio = !sources.is_empty();
     for source in &sources {
-        args.extend([
-            "-f".into(),
-            "dshow".into(),
-            "-thread_queue_size".into(),
-            "1024".into(),
-            "-audio_buffer_size".into(),
-            "80".into(),
-            "-i".into(),
-            format!("audio={source}"),
-        ]);
+        args.extend(source.iter().cloned());
     }
     // DDA decimates at the source, so a GIF never captures the 15 frames per
     // second it is about to throw away.
@@ -303,6 +319,28 @@ mod tests {
 
     use super::*;
 
+    const PIPE: &str = r"\\.\pipe\rapidcap-loopback-test";
+
+    #[test]
+    fn no_loopback_pipe_means_no_system_audio_input() {
+        let args = ffmpeg_args(
+            CaptureKind::Video,
+            &CaptureSource {
+                output_idx: 0,
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            },
+            &Settings::default(),
+            None,
+            Path::new("out.part.mp4"),
+        );
+        let joined = args.join(" ");
+        assert!(!joined.contains("f32le"), "{joined}");
+        assert!(!joined.contains("-c:a"), "{joined}");
+    }
+
     #[test]
     fn video_command_matches_sharex_encoder_and_audio() {
         let args = ffmpeg_args(
@@ -315,6 +353,7 @@ mod tests {
                 height: 601,
             },
             &Settings::default(),
+            Some(PIPE),
             Path::new("out.part.mp4"),
         );
         let joined = args.join(" ");
@@ -325,7 +364,10 @@ mod tests {
         // `-filter_complex` disables automatic stream selection, so both halves
         // of the pipeline have to be mapped explicitly.
         assert!(joined.contains("-map [v] -map 0:a"));
-        assert!(joined.contains("audio=virtual-audio-capturer"));
+        assert!(joined.contains(&format!(
+            "-f f32le -ar 48000 -ch_layout stereo -thread_queue_size 1024 -i {PIPE}"
+        )));
+        assert!(!joined.contains("dshow"), "{joined}");
         assert!(joined.contains("-c:v h264_nvenc -r 30 -preset p7 -tune hq -b:v 3000k"));
         assert!(joined.contains("-c:a aac -ac 2 -b:a 128k"));
     }
@@ -375,15 +417,13 @@ Error opening input file dummy."#;
                 height: 600,
             },
             &settings,
+            Some(PIPE),
             Path::new("out.part.mp4"),
         );
         let joined = args.join(" ");
         // Loopback first, so the two inputs are numbered the same way every
         // time this pair is on.
-        assert!(
-            joined.contains("-i audio=virtual-audio-capturer"),
-            "{joined}"
-        );
+        assert!(joined.contains(&format!("-i {PIPE} -f dshow")), "{joined}");
         assert!(
             joined.contains("-i audio=Headset (Arctis Nova Pro)"),
             "{joined}"
@@ -408,10 +448,11 @@ Error opening input file dummy."#;
                 height: 600,
             },
             &settings,
+            Some(PIPE),
             Path::new("out.part.mp4"),
         );
         let joined = args.join(" ");
-        assert!(!joined.contains("virtual-audio-capturer"), "{joined}");
+        assert!(!joined.contains(PIPE), "{joined}");
         assert!(!joined.contains("amix"), "{joined}");
         assert!(joined.contains("-map [v] -map 0:a"), "{joined}");
     }
@@ -433,6 +474,7 @@ Error opening input file dummy."#;
                     height: 600,
                 },
                 &settings,
+                Some(PIPE),
                 Path::new("out.part"),
             );
             let joined = args.join(" ");
@@ -455,10 +497,11 @@ Error opening input file dummy."#;
                 height: 600,
             },
             &settings,
+            Some(PIPE),
             Path::new("out.part.mp4"),
         );
         let joined = args.join(" ");
-        assert!(!joined.contains("virtual-audio-capturer"), "{joined}");
+        assert!(!joined.contains(PIPE), "{joined}");
         assert!(!joined.contains("dshow"), "{joined}");
         // The codec half matters as much as the input half - an `-c:a` with no
         // audio input is what makes FFmpeg abort instead of recording silently.
@@ -482,6 +525,7 @@ Error opening input file dummy."#;
                 height: 200,
             },
             &Settings::default(),
+            Some(PIPE),
             Path::new("out.part.mkv"),
         );
         let joined = args.join(" ");
@@ -505,6 +549,7 @@ Error opening input file dummy."#;
                 height: 200,
             },
             &Settings::default(),
+            Some(PIPE),
             Path::new("out.part.mp4"),
         );
         let joined = args.join(" ");
@@ -528,7 +573,7 @@ Error opening input file dummy."#;
     }
 
     #[test]
-    #[ignore = "requires interactive desktop, NVENC, FFmpeg, and virtual-audio-capturer"]
+    #[ignore = "requires interactive desktop, NVENC, FFmpeg, and an audio render device"]
     fn real_video_records_and_finalizes() {
         let temp = tempfile::tempdir().unwrap();
         let paths = crate::AppPaths::from_roots(

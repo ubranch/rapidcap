@@ -1,8 +1,6 @@
-//! Settings. The same 400px window as the panel, scrolled rather than tabbed.
-//!
-//! Six sections would be six tabs, and six tabs for a screen this short is
-//! furniture. One column that scrolls puts every setting one gesture away and
-//! costs nothing to build.
+//! Settings, laid out as the Mac's `SettingsView`: quality presets first,
+//! then Capture, Shortcuts, the encoder knobs folded under Advanced, and the
+//! capture folder. One column that scrolls, rather than tabs.
 //!
 //! Every row here writes a key that something reads.
 //!
@@ -14,16 +12,22 @@ use gpui::{
     Anchor, Context, Entity, FocusHandle, FontWeight, IntoElement, ParentElement as _, Render,
     Role, ScrollHandle, SharedString, Styled as _, Window, anchored, deferred, div, prelude::*, px,
 };
-use rapidcap_capture::{CaptureCommand, Settings};
+use rapidcap_capture::{CaptureCommand, ScreenshotAfter, Settings};
 
 use crate::controller::AppController;
 use crate::gallery::home_relative;
 use crate::i18n::t;
-use crate::platform::{hotkey_specs, open_path};
+use crate::icons::Icon;
+use crate::platform::{
+    UNBOUND, chord_from_keystroke, chord_string, command_key, conflicting_command,
+    default_hotkey_specs, hotkey_specs, open_path, print_screen_chord, rebind_hotkey,
+    reset_hotkeys, snipping_tool_holds,
+};
 use crate::window::{
     SelectConfirmAction, SelectFirstAction, SelectLastAction, SelectNextAction, SelectPrevAction,
 };
 use crate::{controls, menu, theme};
+use global_hotkey::hotkey::{Code, Modifiers};
 
 /// Frame rates offered for a video recording.
 ///
@@ -80,11 +84,8 @@ const QUALITY: [Quality; 3] = [
     },
 ];
 
-/// The countdown, as a stepper rather than the panel's segmented control.
-///
-/// The same three delays either way. The panel has one setting to spare a whole
-/// track to; a settings row has 30px and a label beside it.
-const COUNTDOWN: [u8; 3] = AppController::COUNTDOWN_CHOICES;
+/// The countdown delays, the same segmented track as the panel's.
+const COUNTDOWN: [u8; 4] = AppController::COUNTDOWN_CHOICES;
 
 /// The dithers, in FFmpeg's spelling, with what to call each one and what it
 /// costs. The order is the one `DITHERS` validates against, so a file the
@@ -111,6 +112,21 @@ const GIF_DITHER: [(&str, &str, &str); 6] = [
     ("none", "None", "No dithering, gradients band"),
 ];
 
+/// GIF palette statistics, in FFmpeg's spelling, in the order
+/// `PALETTE_STATS_MODES` validates against.
+const GIF_PALETTE: [(&str, &str); 3] = [
+    ("full", "Whole clip"),
+    ("diff", "Changes only"),
+    ("single", "Per frame"),
+];
+
+/// What happens once a screenshot is saved, in the Mac's order.
+const SCREENSHOT_AFTER: [(ScreenshotAfter, &str); 3] = [
+    (ScreenshotAfter::Copy, "Copy"),
+    (ScreenshotAfter::OpenEditor, "Open editor"),
+    (ScreenshotAfter::CopyAndEdit, "Copy and edit"),
+];
+
 /// Every select on the screen.
 ///
 /// One enum rather than five little widgets, because the difference between
@@ -122,8 +138,10 @@ pub enum Select {
     Quality,
     GifFps,
     GifDither,
+    GifPalette,
     AudioBitrate,
     JpegThreshold,
+    ScreenshotAfter,
 }
 
 impl Select {
@@ -133,8 +151,10 @@ impl Select {
             Self::Quality => "settings-quality",
             Self::GifFps => "settings-gif-fps",
             Self::GifDither => "settings-gif-dither",
+            Self::GifPalette => "settings-gif-palette",
             Self::AudioBitrate => "settings-audio-bitrate",
             Self::JpegThreshold => "settings-jpeg-threshold",
+            Self::ScreenshotAfter => "settings-screenshot-after",
         }
     }
 
@@ -147,8 +167,10 @@ impl Select {
             Self::Quality => "settings-quality-row",
             Self::GifFps => "settings-gif-fps-row",
             Self::GifDither => "settings-gif-dither-row",
+            Self::GifPalette => "settings-gif-palette-row",
             Self::AudioBitrate => "settings-audio-bitrate-row",
             Self::JpegThreshold => "settings-jpeg-threshold-row",
+            Self::ScreenshotAfter => "settings-screenshot-after-row",
         }
     }
 
@@ -161,8 +183,10 @@ impl Select {
             Self::Quality => "settings-quality-menu",
             Self::GifFps => "settings-gif-fps-menu",
             Self::GifDither => "settings-gif-dither-menu",
+            Self::GifPalette => "settings-gif-palette-menu",
             Self::AudioBitrate => "settings-audio-bitrate-menu",
             Self::JpegThreshold => "settings-jpeg-threshold-menu",
+            Self::ScreenshotAfter => "settings-screenshot-after-menu",
         }
     }
 
@@ -172,8 +196,10 @@ impl Select {
             Self::Quality => t("Video quality"),
             Self::GifFps => t("GIF frame rate"),
             Self::GifDither => t("Dithering"),
+            Self::GifPalette => t("Palette"),
             Self::AudioBitrate => t("Audio bitrate"),
-            Self::JpegThreshold => t("Convert large PNGs to JPEG"),
+            Self::JpegThreshold => t("Save as JPEG above"),
+            Self::ScreenshotAfter => t("After a screenshot"),
         }
     }
 
@@ -186,7 +212,9 @@ impl Select {
             Self::VideoFps | Self::GifFps => t("Frame rate"),
             Self::Quality => t("Quality"),
             Self::AudioBitrate => t("Bitrate"),
-            Self::GifDither | Self::JpegThreshold => self.label(),
+            Self::GifDither | Self::GifPalette | Self::JpegThreshold | Self::ScreenshotAfter => {
+                self.label()
+            }
         }
     }
 
@@ -197,8 +225,10 @@ impl Select {
             Self::Quality => QUALITY.len(),
             Self::GifFps => GIF_FPS.len(),
             Self::GifDither => GIF_DITHER.len(),
+            Self::GifPalette => GIF_PALETTE.len(),
             Self::AudioBitrate => AUDIO_BITRATE.len(),
             Self::JpegThreshold => JPEG_THRESHOLD.len(),
+            Self::ScreenshotAfter => SCREENSHOT_AFTER.len(),
         }
     }
 
@@ -215,12 +245,18 @@ impl Select {
             Self::GifDither => GIF_DITHER
                 .iter()
                 .position(|(name, ..)| *name == settings.gif.dither),
+            Self::GifPalette => GIF_PALETTE
+                .iter()
+                .position(|(name, _)| *name == settings.gif.palette_stats_mode),
             Self::AudioBitrate => AUDIO_BITRATE
                 .iter()
                 .position(|rate| *rate == settings.audio.bitrate),
             Self::JpegThreshold => JPEG_THRESHOLD
                 .iter()
                 .position(|bytes| *bytes == settings.screenshot.png_to_jpeg_threshold_bytes),
+            Self::ScreenshotAfter => SCREENSHOT_AFTER
+                .iter()
+                .position(|(after, _)| *after == settings.screenshot.after),
         }
     }
 
@@ -231,8 +267,10 @@ impl Select {
             Self::Quality => t(QUALITY[index].name).into(),
             Self::GifFps => format!("{} FPS", GIF_FPS[index]).into(),
             Self::GifDither => t(GIF_DITHER[index].1).into(),
+            Self::GifPalette => t(GIF_PALETTE[index].1).into(),
             Self::AudioBitrate => format!("{} kbps", AUDIO_BITRATE[index] / 1_000).into(),
-            Self::JpegThreshold => above(JPEG_THRESHOLD[index]).into(),
+            Self::JpegThreshold => megabytes(JPEG_THRESHOLD[index]).into(),
+            Self::ScreenshotAfter => t(SCREENSHOT_AFTER[index].1).into(),
         }
     }
 
@@ -259,9 +297,9 @@ impl Select {
 
     /// The second line under the label, which makes the row tall.
     ///
-    /// Only dithering has one. The others are a number in a unit the label
-    /// already names, and a row that restates its own value in smaller grey
-    /// text is a row that has nothing to say.
+    /// Dithering explains the choice that is set; the rest say what the
+    /// setting is for, as the Mac rows do. A number in a unit the label
+    /// already names needs no second line.
     ///
     /// Nothing when the file holds a name that is not on the list: there is no
     /// blurb to show for a value this screen does not know.
@@ -271,6 +309,9 @@ impl Select {
                 let (_, _, blurb) = GIF_DITHER[index];
                 t(blurb).into()
             }),
+            Self::GifPalette => Some(t("One for the clip, or one per frame").into()),
+            Self::AudioBitrate => Some(t("System audio in videos").into()),
+            Self::JpegThreshold => Some(t("Large PNGs become JPEG").into()),
             _ => None,
         }
     }
@@ -287,10 +328,13 @@ impl Select {
                 Self::Quality => format!("{} Mbps", settings.video.bitrate / 1_000_000).into(),
                 Self::GifFps => format!("{} FPS", settings.gif.fps).into(),
                 Self::GifDither => settings.gif.dither.clone().into(),
+                Self::GifPalette => settings.gif.palette_stats_mode.clone().into(),
                 Self::AudioBitrate => format!("{} kbps", settings.audio.bitrate / 1_000).into(),
                 Self::JpegThreshold => {
-                    above(settings.screenshot.png_to_jpeg_threshold_bytes).into()
+                    megabytes(settings.screenshot.png_to_jpeg_threshold_bytes).into()
                 }
+                // Every variant is on the list, so this arm never runs.
+                Self::ScreenshotAfter => t("Copy").into(),
             },
         }
     }
@@ -322,10 +366,12 @@ impl Select {
             }
             Self::GifFps => settings.gif.fps = GIF_FPS[index],
             Self::GifDither => settings.gif.dither = GIF_DITHER[index].0.to_string(),
+            Self::GifPalette => settings.gif.palette_stats_mode = GIF_PALETTE[index].0.to_string(),
             Self::AudioBitrate => settings.audio.bitrate = AUDIO_BITRATE[index],
             Self::JpegThreshold => {
                 settings.screenshot.png_to_jpeg_threshold_bytes = JPEG_THRESHOLD[index]
             }
+            Self::ScreenshotAfter => settings.screenshot.after = SCREENSHOT_AFTER[index].0,
         }
     }
 }
@@ -336,10 +382,79 @@ fn megabytes(bytes: usize) -> String {
     format!("{} MB", bytes / (1 << 20))
 }
 
-/// `Above 2 MB`, the name of one threshold choice.
-fn above(bytes: usize) -> String {
-    t("Above {size}").replace("{size}", &megabytes(bytes))
+/// A whole-app quality profile: one press sets every knob Advanced exposes.
+/// Detected back from the values, so a hand-tuned file shows as Custom. The
+/// values are the Mac's (`SettingsView.swift`), so both apps agree on which
+/// preset a settings file is.
+struct Preset {
+    id: &'static str,
+    name: &'static str,
+    tagline: &'static str,
+    icon: Icon,
+    apply: fn(&mut Settings),
 }
+
+impl Preset {
+    fn matches(&self, settings: &Settings) -> bool {
+        let mut copy = settings.clone();
+        (self.apply)(&mut copy);
+        copy == *settings
+    }
+}
+
+const PRESETS: [Preset; 3] = [
+    Preset {
+        id: "settings-preset-studio",
+        name: "Studio",
+        tagline: "Sharpest frames, smoothest motion",
+        icon: Icon::PresetStudio,
+        apply: |s| {
+            s.video.fps = 60;
+            s.video.bitrate = 6_000_000;
+            s.video.preset = "p7".into();
+            s.video.tune = "hq".into();
+            s.gif.fps = 20;
+            s.gif.dither = "sierra2_4a".into();
+            s.gif.palette_stats_mode = "full".into();
+            s.audio.bitrate = 192_000;
+            s.screenshot.png_to_jpeg_threshold_bytes = 8 << 20;
+        },
+    },
+    Preset {
+        id: "settings-preset-everyday",
+        name: "Everyday",
+        tagline: "Crisp enough, light enough",
+        icon: Icon::PresetEveryday,
+        apply: |s| {
+            s.video.fps = 30;
+            s.video.bitrate = 3_000_000;
+            s.video.preset = "p7".into();
+            s.video.tune = "hq".into();
+            s.gif.fps = 15;
+            s.gif.dither = "sierra2_4a".into();
+            s.gif.palette_stats_mode = "full".into();
+            s.audio.bitrate = 128_000;
+            s.screenshot.png_to_jpeg_threshold_bytes = 2 << 20;
+        },
+    },
+    Preset {
+        id: "settings-preset-featherlight",
+        name: "Featherlight",
+        tagline: "Tiny files for chat and email",
+        icon: Icon::PresetFeatherlight,
+        apply: |s| {
+            s.video.fps = 24;
+            s.video.bitrate = 1_500_000;
+            s.video.preset = "p5".into();
+            s.video.tune = "hq".into();
+            s.gif.fps = 10;
+            s.gif.dither = "bayer".into();
+            s.gif.palette_stats_mode = "diff".into();
+            s.audio.bitrate = 96_000;
+            s.screenshot.png_to_jpeg_threshold_bytes = 1 << 20;
+        },
+    },
+];
 
 pub struct SettingsView {
     controller: Entity<AppController>,
@@ -355,7 +470,16 @@ pub struct SettingsView {
     /// it asks twice. A modal for one button is furniture; the button changing
     /// its own label is the same question with none of the machinery.
     confirm_reset: bool,
+    /// Whether the Advanced disclosure is open. Shut by default, as on the
+    /// Mac: the presets cover what most people change.
+    advanced: bool,
     _controller: gpui::Subscription,
+    /// The command whose row is waiting for a chord.
+    recording: Option<CaptureCommand>,
+    /// A short line shown under one row: a chord another command holds.
+    notice: Option<(CaptureCommand, SharedString)>,
+    _notice_timer: Option<gpui::Task<()>>,
+    _keys: gpui::Subscription,
 }
 
 impl SettingsView {
@@ -365,15 +489,50 @@ impl SettingsView {
             scroll: ScrollHandle::new(),
             open: None,
             confirm_reset: false,
+            advanced: false,
             // Settings can move without this screen touching them - the panel
             // owns the countdown and the audio chip too.
             _controller: cx.observe(&controller, |_, _, cx| cx.notify()),
             controller,
+            recording: None,
+            notice: None,
+            _notice_timer: None,
+            _keys: {
+                // Ahead of every key binding, so Esc and the chord being
+                // recorded reach the recorder instead of the panel.
+                let view = cx.weak_entity();
+                cx.intercept_keystrokes(move |event, window, cx| {
+                    let Some(view) = view.upgrade() else {
+                        return;
+                    };
+                    if view.read(cx).recording.is_none() {
+                        return;
+                    }
+                    // Settings was left (Back, another screen, window hidden)
+                    // or the field lost focus: stop recording, save nothing.
+                    let left = !window.is_window_active()
+                        || !view.read(cx).focus_handle.contains_focused(window, cx);
+                    if left {
+                        view.update(cx, |this, cx| this.stop_recording(cx));
+                        return;
+                    }
+                    cx.stop_propagation();
+                    view.update(cx, |this, cx| this.record_key(&event.keystroke, cx));
+                })
+            },
         }
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus_handle
+    }
+
+    /// Drop a half-recorded shortcut, so no later key press is saved.
+    pub fn stop_recording(&mut self, cx: &mut Context<Self>) {
+        if self.recording.take().is_some() | self.notice.take().is_some() {
+            self._notice_timer = None;
+            cx.notify();
+        }
     }
 
     /// Close whatever is open. Called by Escape, which the panel handles: one
@@ -479,41 +638,24 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn section(&self, label: &'static str, rows: Vec<gpui::AnyElement>) -> impl IntoElement {
+    /// A titled card: the heading outside, 6px above the glass. Outside, not
+    /// in it: a heading inside a card is a row that cannot be used.
+    fn section(&self, label: &str, rows: Vec<gpui::AnyElement>) -> gpui::Div {
         div()
             .flex()
             .flex_col()
-            .child(
-                // Outside the card, not in it: a card is one group of related
-                // rows, and a heading inside it is a row that cannot be used.
-                div()
-                    .px(theme::u(6.0))
-                    .pb(theme::u(6.0))
-                    .text_size(theme::u(theme::TEXT_TINY))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text_muted())
-                    .child(label.to_uppercase()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(theme::u(2.0))
-                    .p(theme::u(4.0))
-                    .rounded(theme::u(theme::RADIUS))
-                    .bg(theme::bg_card())
-                    .border_1()
-                    .border_color(theme::border_card())
-                    .children(rows),
-            )
+            .gap(theme::u(theme::GAP_CHIP))
+            .child(controls::section_title(label))
+            .child(controls::card().children(divided(rows)))
     }
 
     /// A select row: the pill, and the menu hanging under it when it is open.
     ///
     /// The menu is `deferred` so it paints over the rows below rather than
-    /// under them, and anchored to the pill's own position rather than to a
-    /// measured point - it is rendered where the pill is, which is what
-    /// `anchored` uses when it is given no position of its own.
+    /// under them. `anchored` with no position of its own opens where it is
+    /// laid out, so it sits in a zero-size box pinned to the pill's top-right
+    /// corner and hangs from its own top-right: right edges line up and the
+    /// menu opens directly below the pill.
     fn select_row(&self, select: Select, cx: &mut Context<Self>) -> gpui::AnyElement {
         let settings = self.controller.read(cx).settings().clone();
         let open = match self.open {
@@ -552,12 +694,12 @@ impl SettingsView {
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle(select, cx))),
                     )
                     .children(open.map(|highlighted| {
-                        deferred(
+                        div().absolute().top_0().right_0().size_0().child(deferred(
                             anchored()
-                                .anchor(Anchor::TopLeft)
-                                // Clear of the pill it belongs to, by the same
-                                // 4px the menu keeps inside its own border.
-                                .offset(gpui::point(px(0.0), px(34.0)))
+                                .anchor(Anchor::TopRight)
+                                // Clear of the 22px pill it belongs to, by the
+                                // same 4px the menu keeps inside its own border.
+                                .offset(gpui::point(px(0.0), px(26.0)))
                                 .snap_to_window_with_margin(px(8.0))
                                 .child(
                                     menu::surface(select.menu_id(), menu::WIDTH)
@@ -583,7 +725,7 @@ impl SettingsView {
                                             },
                                         )),
                                 ),
-                        )
+                        ))
                     })),
             )
             .into_any_element()
@@ -596,7 +738,7 @@ impl SettingsView {
     /// irreversible is a colour, not a warning.
     fn reset_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let armed = self.confirm_reset;
-        controls::ghost_button(
+        controls::action_button(
             "settings-reset-button",
             if armed {
                 t("Confirm reset")
@@ -615,31 +757,201 @@ impl SettingsView {
             this.controller.update(cx, |controller, cx| {
                 controller.edit_settings(|settings| *settings = Settings::default(), cx);
             });
+            // The saved rebinds are gone; the live ones go with them.
+            let unavailable = reset_hotkeys(cx);
+            this.controller.update(cx, |controller, cx| {
+                controller.set_unavailable_hotkeys(unavailable, cx)
+            });
             cx.notify();
         }))
     }
 
-    /// The five chords, and which of them the OS refused.
+    /// The five chords, which of them the OS refused, and the recorder.
     ///
     /// `RegisterHotKey` is first-come-first-served, so a chord another running
-    /// app claimed first simply fails for RapidCap. The panel's mode cards say
-    /// so already, but only four commands have a card and this list is where
-    /// someone comes to read their hotkeys.
-    fn hotkey_rows(&self, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
+    /// app claimed first simply fails for RapidCap. The row says so, and a
+    /// click on the chord records a new one.
+    fn hotkey_rows(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let controller = self.controller.read(cx);
-        hotkey_specs()
+        let rows: Vec<_> = hotkey_specs()
             .into_iter()
             .map(|spec| {
-                let clash = !controller.hotkey_registered(spec.command());
-                controls::row(
-                    command_id(spec.command()),
-                    command_name(spec.command()),
-                    clash.then(|| t("Taken by another app").into()),
+                let command = spec.command();
+                let default_unbound = default_hotkey_specs()
+                    .into_iter()
+                    .any(|default| default.command() == command && default.chord().is_none());
+                let registered = controller.hotkey_registered(command);
+                let snipping = !registered && spec.chord().is_some_and(snipping_tool_holds);
+                (
+                    command,
+                    spec.label(),
+                    default_unbound,
+                    !registered,
+                    snipping,
                 )
-                .child(controls::hotkey_field(spec.label(), clash))
-                .into_any_element()
+            })
+            .collect();
+        rows.into_iter()
+            .map(|(command, label, default_unbound, clash, snipping)| {
+                let recording = self.recording == Some(command);
+                let sub = match &self.notice {
+                    Some((noticed, text)) if *noticed == command => Some(text.clone()),
+                    _ if recording && default_unbound => {
+                        Some(t("Esc cancels · Backspace clears the shortcut").into())
+                    }
+                    _ if recording => {
+                        Some(t("Esc cancels · Backspace restores the default").into())
+                    }
+                    _ if clash && snipping => Some(t("Used by Snipping Tool").into()),
+                    _ if clash => Some(t("In use by another app").into()),
+                    _ if label.is_none() => Some(t("Click to set").into()),
+                    _ => Some(command_description(command).into()),
+                };
+                let label = label.unwrap_or_else(|| t("Not set").into());
+                // GPUI never sees a Print Screen key-down, so the recorder
+                // offers it as a button, with whatever modifiers are held.
+                let print_screen = recording.then(|| {
+                    controls::action_button("hotkey-print-screen", t("Print Screen"), false)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let chord = print_screen_chord(&window.modifiers());
+                            this.assign(command, Some(chord), cx);
+                        }))
+                });
+                let snipping_link = (clash && !recording && snipping).then(|| {
+                    controls::action_button(
+                        "hotkey-snipping-setting",
+                        t("Open Windows setting"),
+                        false,
+                    )
+                    .on_click(|_, _, _| {
+                        let uri = std::path::Path::new("ms-settings:easeofaccess-keyboard");
+                        if let Err(error) = open_path(uri) {
+                            tracing::warn!(%error, "open keyboard settings");
+                        }
+                    })
+                });
+                controls::row(command_id(command), command_name(command), sub)
+                    .children(snipping_link)
+                    .children(print_screen)
+                    .child(
+                        controls::shortcut_field(field_id(command), label, clash, recording)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.recording = if this.recording == Some(command) {
+                                    None
+                                } else {
+                                    Some(command)
+                                };
+                                this.notice = None;
+                                this.focus_handle.focus(window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element()
             })
             .collect()
+    }
+
+    /// One key press while a row is recording. Esc stops, Backspace or Delete
+    /// puts the default back, anything that makes a chord is assigned, and
+    /// anything else - a bare letter - keeps listening.
+    fn record_key(&mut self, keystroke: &gpui::Keystroke, cx: &mut Context<Self>) {
+        let Some(command) = self.recording else {
+            return;
+        };
+        let bare = !keystroke.modifiers.modified();
+        match keystroke.key.as_str() {
+            "escape" if bare => {
+                self.recording = None;
+                cx.notify();
+                return;
+            }
+            "backspace" | "delete" if bare => {
+                // The default: a chord, or none for commands that ship unbound.
+                let default = default_hotkey_specs()
+                    .into_iter()
+                    .find(|spec| spec.command() == command)
+                    .and_then(|spec| spec.chord());
+                self.assign(command, default, cx);
+                return;
+            }
+            _ => {}
+        }
+        if let Some(chord) = chord_from_keystroke(keystroke) {
+            self.assign(command, Some(chord), cx);
+        }
+    }
+
+    /// Put `command` on a chord, or unbind it with `None`: refused if another
+    /// RapidCap command holds the chord, otherwise registered now and saved.
+    /// A chord the OS refuses is kept and the row turns amber.
+    fn assign(
+        &mut self,
+        command: CaptureCommand,
+        chord: Option<(Modifiers, Code)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.recording = None;
+        if let Some(other) = chord.and_then(|(modifiers, code)| {
+            conflicting_command(&hotkey_specs(), command, modifiers, code)
+        }) {
+            let text = t("Already used by {command}").replace("{command}", command_name(other));
+            self.flash(command, text.into(), cx);
+            return;
+        }
+        let (_, unavailable) = rebind_hotkey(cx, command, chord);
+        let is_default = default_hotkey_specs()
+            .into_iter()
+            .any(|spec| spec.command() == command && spec.chord() == chord);
+        let key = command_key(command);
+        let saved = chord.map_or_else(
+            || UNBOUND.to_string(),
+            |(modifiers, code)| chord_string(modifiers, code),
+        );
+        self.controller.update(cx, |controller, cx| {
+            controller.set_unavailable_hotkeys(unavailable, cx);
+            controller.edit_settings(
+                |settings| {
+                    if is_default {
+                        settings.shortcuts.remove(key);
+                    } else {
+                        settings.shortcuts.insert(key.to_string(), saved);
+                    }
+                },
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
+    /// Show a line under one row for a few seconds.
+    fn flash(&mut self, command: CaptureCommand, text: SharedString, cx: &mut Context<Self>) {
+        self.notice = Some((command, text));
+        self._notice_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(2500))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.notice = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+}
+
+const fn field_id(command: CaptureCommand) -> &'static str {
+    match command {
+        CaptureCommand::CaptureRegion => "hotkey-region-field",
+        CaptureCommand::CaptureActiveWindow => "hotkey-window-field",
+        CaptureCommand::ToggleVideo => "hotkey-video-field",
+        CaptureCommand::ToggleGif => "hotkey-gif-field",
+        CaptureCommand::TogglePause => "hotkey-pause-field",
+        CaptureCommand::Cancel => "hotkey-cancel-field",
+        CaptureCommand::CaptureDisplay => "hotkey-display-field",
+        CaptureCommand::CaptureWindowUnderPointer => "hotkey-pointer-window-field",
+        CaptureCommand::Restart => "hotkey-restart-field",
+        CaptureCommand::Discard => "hotkey-discard-field",
+        CaptureCommand::Stop => "hotkey-stop-field",
     }
 }
 
@@ -656,6 +968,30 @@ pub(crate) fn command_name(command: CaptureCommand) -> &'static str {
         CaptureCommand::ToggleGif => t("Record GIF"),
         CaptureCommand::TogglePause => t("Pause · resume"),
         CaptureCommand::Cancel => t("Cancel"),
+        CaptureCommand::CaptureDisplay => t("Screenshot display"),
+        CaptureCommand::CaptureWindowUnderPointer => t("Window under pointer"),
+        CaptureCommand::Restart => t("Restart recording"),
+        CaptureCommand::Discard => t("Delete recording"),
+        CaptureCommand::Stop => t("Stop recording"),
+    }
+}
+
+/// The one sentence under a hotkey row: what pressing the chord does.
+pub(crate) fn command_description(command: CaptureCommand) -> &'static str {
+    match command {
+        CaptureCommand::CaptureRegion => t("Drag over the screen to capture an area."),
+        CaptureCommand::CaptureActiveWindow => t("Click a window to capture it."),
+        CaptureCommand::ToggleVideo => t("Start or stop a video recording."),
+        CaptureCommand::ToggleGif => t("Start or stop a GIF recording."),
+        CaptureCommand::TogglePause => t("Pause or resume the running recording."),
+        CaptureCommand::CaptureDisplay => t("Capture the whole display under your pointer."),
+        CaptureCommand::CaptureWindowUnderPointer => {
+            t("Capture the window under your pointer, with no overlay.")
+        }
+        CaptureCommand::Restart => t("Discard the take and record the same area again."),
+        CaptureCommand::Stop => t("Save the recording. Cancels a countdown."),
+        CaptureCommand::Discard => t("Discard the take without saving it."),
+        CaptureCommand::Cancel => t("Close the capture without saving."),
     }
 }
 
@@ -667,6 +1003,11 @@ const fn command_id(command: CaptureCommand) -> &'static str {
         CaptureCommand::ToggleGif => "hotkey-gif",
         CaptureCommand::TogglePause => "hotkey-pause",
         CaptureCommand::Cancel => "hotkey-cancel",
+        CaptureCommand::CaptureDisplay => "hotkey-display",
+        CaptureCommand::CaptureWindowUnderPointer => "hotkey-pointer-window",
+        CaptureCommand::Restart => "hotkey-restart",
+        CaptureCommand::Discard => "hotkey-discard",
+        CaptureCommand::Stop => "hotkey-stop",
     }
 }
 
@@ -674,10 +1015,11 @@ impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = self.controller.read(cx).settings().clone();
         let paths = self.controller.read(cx).paths().clone();
-        let countdown = settings.countdown_seconds;
-        let index = COUNTDOWN.iter().position(|slot| *slot == countdown);
         let folder = paths.capture_root.display().to_string();
         let capture_root = paths.capture_root.clone();
+        // An open menu lives inside Advanced, so the disclosure cannot be shut
+        // over it - the keyboard can open a select the eye cannot see.
+        let advanced = self.advanced || self.open.is_some();
 
         div()
             .id("settings")
@@ -689,181 +1031,81 @@ impl Render for SettingsView {
             .track_scroll(&self.scroll)
             .flex()
             .flex_col()
-            .gap(theme::u(theme::GAP))
-            .p(theme::u(theme::PAD))
-            .child(self.section(
-                t("Capture"),
-                vec![
-                        controls::row("settings-countdown", t("Countdown"), None)
-                            .child(
-                                controls::stepper("settings-countdown-stepper")
-                                    .child(
-                                        controls::step_button(
-                                            "countdown-down",
-                                            t("Shorter countdown"),
-                                            controls::Step::Down,
-                                            index.is_some_and(|index| index > 0),
-                                        )
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.controller.update(cx, |controller, cx| {
-                                                    controller.set_countdown(
-                                                        COUNTDOWN
-                                                            [index.unwrap_or(1).saturating_sub(1)],
-                                                        cx,
-                                                    );
-                                                });
-                                            }),
-                                        ),
-                                    )
-                                    .child(controls::step_value(countdown_label(countdown)))
-                                    .child(
-                                        controls::step_button(
-                                            "countdown-up",
-                                            t("Longer countdown"),
-                                            controls::Step::Up,
-                                            index.is_some_and(|index| index + 1 < COUNTDOWN.len()),
-                                        )
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.controller.update(cx, |controller, cx| {
-                                                    let next = (index.unwrap_or(0) + 1)
-                                                        .min(COUNTDOWN.len() - 1);
-                                                    controller.set_countdown(COUNTDOWN[next], cx);
-                                                });
-                                            }),
-                                        ),
-                                    ),
-                            )
-                            .into_any_element(),
-                        controls::row(
-                            "settings-clipboard",
-                            t("Copy to clipboard"),
-                            Some(
-                                t("Screenshots only").into(),
-                            ),
-                        )
-                        .child(
-                            controls::toggle(
-                                "settings-clipboard-toggle",
-                                t("Copy to clipboard"),
-                                settings.screenshot.copy_to_clipboard,
-                            )
+            .gap(theme::u(theme::SPACE_16))
+            .p(theme::u(theme::SPACE_12))
+            .child(self.preset_picker(&settings, cx))
+            .child(self.section(t("Capture"), self.capture_rows(&settings, cx)))
+            .child(self.section(t("Shortcuts"), self.hotkey_rows(cx)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(theme::u(theme::GAP_CHIP))
+                    .child(
+                        controls::disclosure("settings-advanced", t("Advanced"), advanced)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.controller.update(cx, |controller, cx| {
-                                    controller.toggle_copy_to_clipboard(cx)
-                                });
+                                this.advanced = !this.advanced;
+                                if !this.advanced {
+                                    this.open = None;
+                                }
+                                cx.notify();
                             })),
-                        )
-                        .into_any_element(),
-                        controls::row(
-                            "settings-hide-panel",
-                            t("Hide panel while capturing"),
-                            None,
-                        )
-                        .child(
-                            controls::toggle(
-                                "settings-hide-panel-toggle",
-                                t("Hide panel while capturing"),
-                                settings.hide_panel_while_capturing,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.controller.update(cx, |controller, cx| {
-                                    controller.toggle_hide_panel(cx)
-                                });
-                            })),
-                        )
-                        .into_any_element(),
-                    ],
-            ))
-            .child(self.section(
-                "Video",
-                vec![
-                    self.select_row(Select::VideoFps, cx),
-                    self.select_row(Select::Quality, cx),
-                ],
-            ))
-            .child(self.section(
-                "GIF",
-                vec![
-                    self.select_row(Select::GifFps, cx),
-                    self.select_row(Select::GifDither, cx),
-                ],
-            ))
-            .child(self.section(
-                t("Audio"),
-                vec![
-                        controls::row(
-                            "settings-audio",
-                            t("System audio"),
-                            Some(t("Applies from the next recording").into()),
-                        )
-                        .child(
-                            controls::toggle(
-                                "settings-audio-toggle",
-                                t("System audio"),
-                                settings.audio.enabled,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.controller
-                                    .update(cx, |controller, cx| controller.toggle_audio(cx));
-                            })),
-                        )
-                        .into_any_element(),
-                        self.select_row(Select::AudioBitrate, cx),
-                    ],
-            ))
-            .child(self.section(t("Hotkeys"), self.hotkey_rows(cx)))
-            .child(self.section(
-                t("Storage"),
-                vec![
-                    controls::row("settings-folder", t("Save to"), None)
-                        .child(
-                            controls::path_field(
-                                "settings-folder-path",
-                                folder_tail(&folder),
-                                folder,
-                            )
-                            .child(
-                                controls::action_button("settings-folder-open", t("Open")).on_click(
-                                    cx.listener(move |_, _, _, _| {
-                                        if let Err(error) = open_path(&capture_root) {
-                                            tracing::error!(%error, "open capture folder");
-                                        }
-                                    }),
-                                ),
-                            ),
-                        )
-                        .into_any_element(),
-                    self.select_row(Select::JpegThreshold, cx),
-                    controls::row(
-                        "settings-reset",
-                        t("Reset all settings"),
-                        Some(if self.confirm_reset {
-                            t("Press again to reset everything").into()
-                        } else {
-                            t("There is no undo").into()
-                        }),
                     )
-                    .child(self.reset_button(cx))
-                    .into_any_element(),
-                ],
-            ))
+                    .children(advanced.then(|| self.advanced_card(cx))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(theme::u(6.0))
+                    .child(controls::section_title(t("Save to")))
+                    .child(
+                        controls::card().child(
+                            div()
+                                .id("settings-folder")
+                                .aria_label(folder.clone())
+                                .min_h(theme::u(theme::ROW_MIN_H))
+                                .flex()
+                                .items_center()
+                                .gap(theme::u(10.0))
+                                .child(Icon::Folder.element(theme::u(13.0), theme::accent()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(theme::MONO)
+                                        .text_size(theme::u(theme::TEXT_SECONDARY))
+                                        .text_color(theme::text_primary())
+                                        .child(folder_tail(&folder)),
+                                )
+                                .child(
+                                    controls::action_button(
+                                        "settings-folder-open",
+                                        t("Open"),
+                                        false,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |_, _, _, _| {
+                                            if let Err(error) = open_path(&capture_root) {
+                                                tracing::error!(%error, "open capture folder");
+                                            }
+                                        },
+                                    )),
+                                ),
+                        ),
+                    ),
+            )
             .child(
                 // The file, named, for the settings this screen deliberately
                 // does not show: the schema version, the audio channel count
                 // and the raw NVENC strings all live there and nowhere else.
-                // Two lines, each whole: the version, then the file. As one
-                // run the path broke wherever the width ran out, mid-folder.
                 div()
-                    .px(theme::u(6.0))
-                    .pt(theme::u(2.0))
-                    .pb(theme::u(4.0))
                     .flex()
                     .flex_col()
                     .gap(theme::u(2.0))
-                    .text_size(theme::u(theme::TEXT_MICRO))
-                    .text_color(theme::text_muted())
+                    .text_size(theme::u(theme::TEXT_CAPTION))
+                    .text_color(theme::text_tertiary())
                     .child(
                         t("RapidCap {version} · settings schema v{schema}")
                             .replace("{version}", env!("CARGO_PKG_VERSION"))
@@ -874,13 +1116,216 @@ impl Render for SettingsView {
     }
 }
 
-/// The countdown as a stepper reads it. `Off` rather than `0 s`, because zero
-/// seconds of waiting is not a duration anybody sets.
+impl SettingsView {
+    /// The `QUALITY` heading, `Custom` when no preset matches, and the three
+    /// preset cards.
+    fn preset_picker(&self, settings: &Settings, cx: &mut Context<Self>) -> gpui::Div {
+        let current = PRESETS.iter().position(|preset| preset.matches(settings));
+        div()
+            .flex()
+            .flex_col()
+            .gap(theme::u(theme::GAP_CHIP))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(controls::section_title(t("Quality")))
+                    .children(current.is_none().then(|| {
+                        div()
+                            .pr(theme::u(4.0))
+                            .text_size(theme::u(theme::TEXT_CAPTION))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::accent())
+                            .child(t("Custom"))
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(theme::u(8.0))
+                    .children(PRESETS.iter().enumerate().map(|(index, preset)| {
+                        controls::preset_card(
+                            preset.id,
+                            preset.icon,
+                            t(preset.name),
+                            t(preset.tagline),
+                            current == Some(index),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.controller.update(cx, |controller, cx| {
+                                controller
+                                    .edit_settings(|settings| (PRESETS[index].apply)(settings), cx);
+                            });
+                        }))
+                    })),
+            )
+    }
+
+    /// Countdown, Hide panel, Copy screenshots, System audio - the Mac order.
+    fn capture_rows(&self, settings: &Settings, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        const SLOT_IDS: [&str; 4] = ["countdown-0", "countdown-1", "countdown-2", "countdown-3"];
+        let countdown = settings.countdown_seconds;
+        #[allow(unused_mut)]
+        let mut rows = vec![
+            controls::row(
+                "settings-countdown",
+                t("Countdown"),
+                Some(t("Before a recording starts").into()),
+            )
+            .child(
+                controls::segmented("settings-countdown-segmented")
+                    .aria_label(t("Countdown"))
+                    .children(COUNTDOWN.iter().enumerate().map(|(index, seconds)| {
+                        let seconds = *seconds;
+                        controls::segment(
+                            SLOT_IDS[index],
+                            countdown_label(seconds),
+                            seconds == countdown,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.controller
+                                .update(cx, |controller, cx| controller.set_countdown(seconds, cx));
+                        }))
+                    })),
+            )
+            .into_any_element(),
+            controls::row(
+                "settings-hide-panel",
+                t("Hide panel while capturing"),
+                Some(t("It never lands in a recording either way").into()),
+            )
+            .child(
+                controls::toggle(
+                    "settings-hide-panel-toggle",
+                    t("Hide panel while capturing"),
+                    settings.hide_panel_while_capturing,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.controller
+                        .update(cx, |controller, cx| controller.toggle_hide_panel(cx));
+                })),
+            )
+            .into_any_element(),
+            controls::row(
+                "settings-clipboard",
+                t("Copy screenshots"),
+                Some(t("Put each screenshot on the clipboard").into()),
+            )
+            .child(
+                controls::toggle(
+                    "settings-clipboard-toggle",
+                    t("Copy screenshots"),
+                    settings.screenshot.copy_to_clipboard,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.controller
+                        .update(cx, |controller, cx| controller.toggle_copy_to_clipboard(cx));
+                })),
+            )
+            .into_any_element(),
+            controls::row(
+                "settings-audio",
+                t("System audio"),
+                Some(t("Record what your PC plays into videos").into()),
+            )
+            .child(
+                controls::toggle(
+                    "settings-audio-toggle",
+                    t("System audio"),
+                    settings.audio.enabled,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.controller
+                        .update(cx, |controller, cx| controller.toggle_audio(cx));
+                })),
+            )
+            .into_any_element(),
+        ];
+        #[cfg(windows)]
+        rows.insert(
+            3,
+            controls::row(
+                "settings-toast",
+                t("Show notification after capture"),
+                Some(t("A card in the corner with the saved file").into()),
+            )
+            .child(
+                controls::toggle(
+                    "settings-toast-toggle",
+                    t("Show notification after capture"),
+                    settings.show_capture_toast,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.controller.update(cx, |controller, cx| {
+                        controller.edit_settings(
+                            |settings| settings.show_capture_toast = !settings.show_capture_toast,
+                            cx,
+                        )
+                    });
+                })),
+            )
+            .into_any_element(),
+        );
+        rows.push(self.select_row(Select::ScreenshotAfter, cx));
+        rows
+    }
+
+    /// The encoder knobs, grouped under subheads, and Reset at the end - the
+    /// one Windows-only row, kept with the knobs it throws away.
+    fn advanced_card(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let reset = controls::row(
+            "settings-reset",
+            t("Reset all settings"),
+            Some(if self.confirm_reset {
+                t("Press again to reset everything").into()
+            } else {
+                t("There is no undo").into()
+            }),
+        )
+        .child(self.reset_button(cx))
+        .into_any_element();
+        controls::card()
+            .child(controls::subhead(t("Video")))
+            .children(divided(vec![
+                self.select_row(Select::VideoFps, cx),
+                self.select_row(Select::Quality, cx),
+            ]))
+            .child(controls::subhead(t("Audio")))
+            .children(divided(vec![self.select_row(Select::AudioBitrate, cx)]))
+            .child(controls::subhead("GIF"))
+            .children(divided(vec![
+                self.select_row(Select::GifFps, cx),
+                self.select_row(Select::GifDither, cx),
+                self.select_row(Select::GifPalette, cx),
+            ]))
+            .child(controls::subhead(t("Screenshots")))
+            .children(divided(vec![
+                self.select_row(Select::JpegThreshold, cx),
+                reset,
+            ]))
+    }
+}
+
+/// Rows with a hairline between each pair and none at the ends.
+fn divided(rows: Vec<gpui::AnyElement>) -> Vec<gpui::AnyElement> {
+    let mut out = Vec::with_capacity(rows.len() * 2);
+    for (index, row) in rows.into_iter().enumerate() {
+        if index > 0 {
+            out.push(controls::divider().into_any_element());
+        }
+        out.push(row);
+    }
+    out
+}
+
+/// A countdown slot. `Off` rather than `0s`, because zero seconds of waiting
+/// is not a duration anybody sets; `3s` as the Mac track reads it.
 fn countdown_label(seconds: u8) -> String {
     if seconds == 0 {
         t("Off").to_string()
     } else {
-        format!("{seconds} s")
+        format!("{seconds}s")
     }
 }
 
@@ -925,6 +1370,8 @@ mod tests {
             .iter()
             .map(|quality| quality.name)
             .chain(GIF_DITHER.iter().map(|(_, _, blurb)| *blurb))
+            .chain(GIF_PALETTE.iter().map(|(_, name)| *name))
+            .chain(PRESETS.iter().map(|preset| preset.tagline))
             .chain(["None"]);
         for key in keys {
             assert!(crate::i18n::uz(key).is_some(), "no Uzbek line for {key:?}");
@@ -963,6 +1410,7 @@ mod tests {
             Select::GifDither,
             Select::AudioBitrate,
             Select::JpegThreshold,
+            Select::ScreenshotAfter,
         ] {
             assert!(
                 select.current(&settings).is_some(),

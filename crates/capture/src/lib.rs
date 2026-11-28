@@ -1,4 +1,6 @@
+mod annotate;
 mod clipboard;
+mod frozen;
 mod geometry;
 mod image_file;
 mod naming;
@@ -21,7 +23,17 @@ pub use sck::{capture_screenshot, display_scale, ensure_screen_access};
 #[cfg(windows)]
 pub use wgc::capture_screenshot;
 
-pub use clipboard::{ClipboardError, write_clipboard, write_clipboard_file, write_clipboard_text};
+pub use annotate::{
+    AnnotateError, Annotation, Backdrop, Beautify, GRADIENTS, Point, Rendered, SOLID, edited_path,
+    render, save_rendered, text_extent,
+};
+pub use clipboard::{
+    ClipboardError, add_clipboard_file, write_clipboard, write_clipboard_file,
+    write_clipboard_image, write_clipboard_text,
+};
+#[cfg(windows)]
+pub use frozen::freeze_screen;
+pub use frozen::{FrozenScreen, hold_frozen, release_frozen, take_frozen_crop};
 pub use geometry::{CaptureError, CaptureTarget, CapturedFrame, PhysicalRegion, RawFrame};
 pub use image_file::{ImageFileError, save_screenshot};
 pub use naming::OutputNamer;
@@ -29,9 +41,9 @@ pub use recording::{
     RecordingError, RecordingSession, encode_gif, ffmpeg_path, media_duration, microphones,
     parse_duration, recording_paths,
 };
-pub use screenshot::{SavedCapture, ScreenshotError, capture_and_save};
+pub use screenshot::{SavedCapture, ScreenshotError, capture_and_save, save_capture};
 pub use settings::{
-    AppPaths, DITHERS, PALETTE_STATS_MODES, Settings, SettingsError, SettingsStore,
+    AppPaths, DITHERS, PALETTE_STATS_MODES, ScreenshotAfter, Settings, SettingsError, SettingsStore,
 };
 pub use state::{
     CaptureCommand, CaptureEvent, CaptureFailure, CaptureKind, CaptureState, SavedOutput,

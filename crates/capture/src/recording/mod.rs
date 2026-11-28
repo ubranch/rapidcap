@@ -18,6 +18,8 @@ use chrono::{Datelike, Local};
 
 use crate::{AppPaths, CaptureKind, CaptureTarget, OutputNamer, Settings};
 
+#[cfg(windows)]
+mod loopback;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(windows)]
@@ -59,6 +61,9 @@ pub struct RecordingSession {
     temp_stem: PathBuf,
     extension: &'static str,
     final_path: PathBuf,
+    /// System audio for the current segment. Dropped with the run it feeds.
+    #[cfg(windows)]
+    loopback: Option<loopback::Loopback>,
 }
 
 impl RecordingSession {
@@ -92,6 +97,8 @@ impl RecordingSession {
             temp_stem,
             extension,
             final_path,
+            #[cfg(windows)]
+            loopback: None,
         };
         session.spawn_segment()?;
         Ok(session)
@@ -102,14 +109,26 @@ impl RecordingSession {
         let path =
             self.temp_stem
                 .with_extension(format!("{}.{}", self.segments.len(), self.extension));
-        let mut command = Command::new(&self.ffmpeg);
-        command
-            .args(platform::ffmpeg_args(
+        #[cfg(windows)]
+        let args = {
+            // No playback device means no system audio, not no recording: the
+            // take goes ahead with the microphone, or silent.
+            self.loopback = (self.kind == CaptureKind::Video && self.settings.audio.enabled)
+                .then(loopback::Loopback::start)
+                .and_then(Result::ok);
+            platform::ffmpeg_args(
                 self.kind,
                 &self.source,
                 &self.settings,
+                self.loopback.as_ref().map(loopback::Loopback::pipe),
                 &path,
-            ))
+            )
+        };
+        #[cfg(not(windows))]
+        let args = platform::ffmpeg_args(self.kind, &self.source, &self.settings, &path);
+        let mut command = Command::new(&self.ffmpeg);
+        command
+            .args(args)
             // FFmpeg is asked to finish by writing "q" to it, so stdin stays a
             // pipe on every platform; only the console hiding below is
             // Windows-shaped.
@@ -117,7 +136,12 @@ impl RecordingSession {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         platform::hide_console(&mut command);
-        self.child = Some(command.spawn().map_err(recording_error)?);
+        let child = command.spawn().map_err(|error| {
+            #[cfg(windows)]
+            drop(self.loopback.take());
+            recording_error(error)
+        })?;
+        self.child = Some(child);
         self.segments.push(path);
         Ok(())
     }
@@ -128,6 +152,9 @@ impl RecordingSession {
     /// an MP4 - so the segment has to be quit rather than killed, and the wait
     /// has to be long enough for the muxer to flush.
     fn close_segment(&mut self) -> Result<(), RecordingError> {
+        // Ends the loopback on every way out below, once FFmpeg is gone.
+        #[cfg(windows)]
+        let _loopback = self.loopback.take();
         let Some(mut child) = self.child.take() else {
             return Ok(());
         };
@@ -192,6 +219,8 @@ impl RecordingSession {
             }
             child.wait().map_err(recording_error)?;
         }
+        #[cfg(windows)]
+        drop(self.loopback.take());
         for segment in &self.segments {
             match fs::remove_file(segment) {
                 Ok(()) => {}

@@ -1,6 +1,6 @@
 //! The icon set.
 //!
-//! One family: a `24` viewBox, `1.5` stroke, round caps and joins, no fills.
+//! One family: a `24` viewBox, `2.25` stroke, round caps and joins, no fills.
 //! Four are filled by definition — the recording dot and the three transport
 //! controls — because a hollow stop button reads as disabled.
 //!
@@ -51,6 +51,27 @@ pub enum Icon {
     Open,
     Exit,
     Warning,
+    // empty states
+    Viewfinder,
+    Filter,
+    // settings presets (Mac: sparkles, dial.medium, leaf)
+    PresetStudio,
+    PresetEveryday,
+    PresetFeatherlight,
+    // editing
+    Pencil,
+    Restart,
+    // editor tools
+    Cursor,
+    Pen,
+    Arrow,
+    Square,
+    Circle,
+    Type,
+    Blur,
+    Highlighter,
+    Undo,
+    Redo,
 }
 
 impl Icon {
@@ -104,7 +125,8 @@ impl Icon {
                 r#"<path d="M4.27 10.5 L5.26 5 L11.26 5"/><path d="M12.74 19 L18.74 19 L19.73 13.5"/><circle cx="12" cy="12" r="1"/>"#
             }
             Self::Settings => {
-                r#"<circle cx="12" cy="12" r="3"/><path d="M12 3v2m0 14v2M3 12h2m14 0h2M5.6 5.6l1.4 1.4m10 10 1.4 1.4m0-12.8-1.4 1.4m-10 10-1.4 1.4"/>"#
+                // Six-tooth cog, SF `gearshape`: rounded teeth around a hub.
+                r#"<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>"#
             }
             Self::Minimize => r#"<path d="M5 12h14"/>"#,
             Self::Close => r#"<path d="M6 6l12 12M18 6 6 18"/>"#,
@@ -127,15 +149,58 @@ impl Icon {
             Self::Warning => {
                 r#"<circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><circle cx="12" cy="16.5" r=".9" fill="black" stroke="none"/>"#
             }
+            Self::Viewfinder => {
+                r#"<path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 10.5A1.5 1.5 0 0 1 8.5 9h1.25l1-1.5h2.5l1 1.5h1.25A1.5 1.5 0 0 1 17 10.5v4a1.5 1.5 0 0 1-1.5 1.5h-7A1.5 1.5 0 0 1 7 14.5z"/><circle cx="12" cy="12.5" r="2"/>"#
+            }
+            Self::Filter => r#"<circle cx="12" cy="12" r="9"/><path d="M8 9h8M9.5 12h5M11 15h2"/>"#,
+            Self::PresetStudio => {
+                r#"<path d="M9.94 15.5a2 2 0 0 0-1.44-1.44l-6.13-1.58a.5.5 0 0 1 0-.96L8.5 9.94A2 2 0 0 0 9.94 8.5l1.58-6.14a.5.5 0 0 1 .96 0l1.58 6.14a2 2 0 0 0 1.44 1.44l6.13 1.58a.5.5 0 0 1 0 .96l-6.13 1.58a2 2 0 0 0-1.44 1.44l-1.58 6.14a.5.5 0 0 1-.96 0z"/><path d="M20 3v4M22 5h-4M4 17v2M5 18H3"/>"#
+            }
+            Self::PresetEveryday => {
+                r#"<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>"#
+            }
+            Self::PresetFeatherlight => {
+                r#"<path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z"/><path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12"/>"#
+            }
+            Self::Pencil => {
+                r#"<path d="M17 3a2.85 2.85 0 0 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/>"#
+            }
+            Self::Restart => {
+                r#"<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>"#
+            }
+            Self::Cursor => {
+                r#"<path d="M4.037 4.688a.495.495 0 0 1 .651-.651l16 6.5a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063z"/>"#
+            }
+            Self::Pen => {
+                r#"<path d="M12 20h9"/><path d="M16.38 3.62a1 1 0 0 1 3 3L7.37 18.64a2 2 0 0 1-.85.5l-2.87.84a.5.5 0 0 1-.62-.62l.84-2.87a2 2 0 0 1 .5-.85z"/>"#
+            }
+            Self::Arrow => r#"<path d="M7 17 17 7"/><path d="M7 7h10v10"/>"#,
+            Self::Square => r#"<rect x="3" y="3" width="18" height="18" rx="2"/>"#,
+            Self::Circle => r#"<circle cx="12" cy="12" r="9"/>"#,
+            Self::Type => r#"<path d="M4 7V4h16v3"/><path d="M9 20h6"/><path d="M12 4v16"/>"#,
+            Self::Blur => {
+                r#"<path d="M12 22a7 7 0 0 0 7-7c0-2-1-3.9-3-5.5s-3.5-4-4-6.5c-.5 2.5-2 4.9-4 6.5S5 13 5 15a7 7 0 0 0 7 7z"/>"#
+            }
+            Self::Highlighter => {
+                r#"<path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/>"#
+            }
+            Self::Undo => {
+                r#"<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5 5.5 5.5 0 0 1-5.5 5.5H11"/>"#
+            }
+            Self::Redo => {
+                r#"<path d="m15 14 5-5-5-5"/><path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5 5.5 5.5 0 0 0 9.5 20H13"/>"#
+            }
         }
     }
 
-    /// Minimize and close are single lines and read thin at 1.5.
+    /// 2.25 on the 24 grid draws ~1.5 px at 16 px, the weight of SF Symbols
+    /// `.medium` on the Mac. Minimize and close are single lines and read
+    /// thin at the base weight, so they (and Check) keep their old ratio.
     const fn stroke(self) -> &'static str {
         match self {
-            Self::Minimize | Self::Close => "1.6",
-            Self::Check => "2",
-            _ => "1.5",
+            Self::Minimize | Self::Close => "2.4",
+            Self::Check => "3",
+            _ => "2.25",
         }
     }
 
@@ -174,6 +239,23 @@ impl Icon {
             Self::Open => "icons/open.svg",
             Self::Exit => "icons/exit.svg",
             Self::Warning => "icons/warning.svg",
+            Self::Viewfinder => "icons/viewfinder.svg",
+            Self::Filter => "icons/filter.svg",
+            Self::PresetStudio => "icons/preset-studio.svg",
+            Self::PresetEveryday => "icons/preset-everyday.svg",
+            Self::PresetFeatherlight => "icons/preset-featherlight.svg",
+            Self::Pencil => "icons/pencil.svg",
+            Self::Restart => "icons/restart.svg",
+            Self::Cursor => "icons/cursor.svg",
+            Self::Pen => "icons/pen.svg",
+            Self::Arrow => "icons/arrow.svg",
+            Self::Square => "icons/square.svg",
+            Self::Circle => "icons/circle.svg",
+            Self::Type => "icons/type.svg",
+            Self::Blur => "icons/blur.svg",
+            Self::Highlighter => "icons/highlighter.svg",
+            Self::Undo => "icons/undo.svg",
+            Self::Redo => "icons/redo.svg",
         }
     }
 
@@ -237,7 +319,7 @@ impl AssetSource for IconAssets {
 
 /// Every icon, in declaration order. The asset source and the tests both walk
 /// this, so a new variant that is not added here fails to resolve at runtime.
-pub const ALL_ICONS: [Icon; 29] = [
+pub const ALL_ICONS: [Icon; 46] = [
     Icon::Region,
     Icon::Window,
     Icon::Video,
@@ -267,13 +349,30 @@ pub const ALL_ICONS: [Icon; 29] = [
     Icon::Open,
     Icon::Exit,
     Icon::Warning,
+    Icon::Viewfinder,
+    Icon::Filter,
+    Icon::PresetStudio,
+    Icon::PresetEveryday,
+    Icon::PresetFeatherlight,
+    Icon::Pencil,
+    Icon::Restart,
+    Icon::Cursor,
+    Icon::Pen,
+    Icon::Arrow,
+    Icon::Square,
+    Icon::Circle,
+    Icon::Type,
+    Icon::Blur,
+    Icon::Highlighter,
+    Icon::Undo,
+    Icon::Redo,
 ];
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 29] = ALL_ICONS;
+    const ALL: [Icon; 46] = ALL_ICONS;
 
     #[test]
     fn every_icon_is_a_closed_svg_on_the_same_grid() {

@@ -95,6 +95,14 @@ $style = [int64][RcWin]::GetWindowLongPtrW($hwnd, -16)
 $script:pass = 0
 $script:fail = 0
 function Hex([int]$x, [int]$y) { $c = $bmp.GetPixel($x, $y); '#{0:X2}{1:X2}{2:X2}' -f $c.R, $c.G, $c.B }
+# Glass is white at a few percent over the body, so its tone is a blend that
+# the GPU may round a step either way. Within 3 per channel is the same token.
+function Like([string]$got, [string]$want) {
+  foreach ($i in 1, 3, 5) {
+    if ([Math]::Abs([Convert]::ToInt32($got.Substring($i, 2), 16) - [Convert]::ToInt32($want.Substring($i, 2), 16)) -gt 3) { return $false }
+  }
+  $true
+}
 
 function Check([string]$name, [bool]$ok, [string]$detail) {
   if ($ok) { $script:pass++; Write-Host ("  PASS  {0}" -f $name) }
@@ -118,20 +126,17 @@ function ExpectDesign([string]$name, $physical, $want) {
 
 # --- measure, never assume -------------------------------------------------
 
-# First row from the top whose centre pixel is the titlebar tone.
+# The panel titlebar has no fill of its own: it is body tone #14161B (theme
+# `bg_body_glass`) from the client top down, so its height cannot be read off a
+# tone change. First row from the top whose centre pixel is the body tone.
 $top = 0
-while ($top -lt $H -and (Hex ([int]($W / 2)) $top) -ne '#1C1C1C') { $top++ }
+while ($top -lt $H -and (Hex ([int]($W / 2)) $top) -ne '#14161B') { $top++ }
 
-# Titlebar runs until the body tone appears. Sampled mid-width: the rounded
-# corners are desktop pixels, not window pixels.
-$y = $top
-$midX = [int]($W / 2)
-while ($y -lt $H -and (Hex $midX $y) -ne '#111111') { $y++ }
-$titlebarH = $y - $top
-$bodyTop = $y
+# The body starts TITLEBAR_H (40) below the client top.
+$bodyTop = $top + (Du 40)
 
 # Walk a column inside the left card, well clear of the centred icon and label.
-# x=196 lands in the 9px gap between the two cards; x=30 is 18px into the card.
+# x=186 is the middle of the 8px gap between the two cards; x=30 is 18px into the card.
 # Stated in design pixels and converted, so the probe lands in the same place
 # whatever the display scale and text size are set to.
 $col = Du 30
@@ -140,7 +145,7 @@ $bands = @()
 $inBand = $false
 $start = 0
 for ($y = $bodyTop; $y -lt $H - 2; $y++) {
-  $isCard = (Hex $col $y) -ne '#111111'
+  $isCard = (Hex $col $y) -ne '#14161B'
   if ($isCard -and -not $inBand) { $inBand = $true; $start = $y }
   elseif (-not $isCard -and $inBand) { $inBand = $false; $bands += [pscustomobject]@{ Top = $start; Height = $y - $start } }
 }
@@ -152,21 +157,21 @@ Write-Host ""
 
 Write-Host "Geometry"
 # The 2px is the physical resize border, subtracted before converting.
-ExpectDesign "panel width 400" ($W - 2) 400
-ExpectDesign "titlebar height 30" $titlebarH 30
-# The header contributes bands of its own (badge, segmented track), so the two
-# card rows and the footer are the last three.
+ExpectDesign "panel width 372" ($W - 2) 372
+ExpectDesign "panel height 280" ($H - $top) 280
+# The header contributes bands of its own (segmented track, fps chips), so the
+# two card rows and the footer are the last three.
 Check "at least three bands found" ($bands.Count -ge 3) "found $($bands.Count)"
 if ($bands.Count -ge 3) {
   $bands = $bands[-3..-1]
-  ExpectDesign "card row 1 height 64" $bands[0].Height 64
-  ExpectDesign "card row 2 height 64" $bands[1].Height 64
-  ExpectDesign "gap between card rows 9" ($bands[1].Top - ($bands[0].Top + $bands[0].Height)) 9
-  ExpectDesign "gap card row 2 to footer 9" ($bands[2].Top - ($bands[1].Top + $bands[1].Height)) 9
-  ExpectDesign "footer chip height 36" $bands[2].Height 36
-  # pad 12 + header 40 + header margin-bottom 3 + the column gap 9 that the flex
-  # container adds between every pair of children.
-  ExpectDesign "body padding above card row 1" ($bands[0].Top - $bodyTop) (12 + 40 + 3 + 9)
+  ExpectDesign "card row 1 height 70" $bands[0].Height 70
+  ExpectDesign "card row 2 height 70" $bands[1].Height 70
+  ExpectDesign "gap between card rows 8" ($bands[1].Top - ($bands[0].Top + $bands[0].Height)) 8
+  ExpectDesign "gap card row 2 to footer 8" ($bands[2].Top - ($bands[1].Top + $bands[1].Height)) 8
+  ExpectDesign "footer chip height 26" $bands[2].Height 26
+  # pad 12 + header (SEG_H 22 + 2 * SEG_PAD 2) + the column gap 8 that the
+  # flex container adds between every pair of children.
+  ExpectDesign "body padding above card row 1" ($bands[0].Top - $bodyTop) (12 + 26 + 8)
   # Counted inclusively: the last client row is $H - 1, and the first row
   # after the chip is already padding, so the run is both ends included.
   # Every other check here is a difference between two rows of the same
@@ -178,14 +183,12 @@ if ($bands.Count -ge 3) {
 Write-Host ""
 Write-Host "Tokens"
 $cardTop = if ($bands.Count -ge 1) { $bands[0].Top } else { $bodyTop }
-Check "titlebar #1C1C1C" ((Hex ([int]($W / 2)) ($top + (Du 15))) -eq '#1C1C1C') ("got " + (Hex ([int]($W / 2)) ($top + (Du 15))))
-Check "body #111111" ((Hex (Du 6) ($bodyTop + (Du 20))) -eq '#111111') ("got " + (Hex (Du 6) ($bodyTop + (Du 20))))
-# #333333, not the #202020 this used to expect. #202020 is 1.1:1 on the
-# #1C1C1C fill - a border nobody could see, which is why it was carried by a
-# #414141 highlight along the top edge only. Both are gone; see
-# docs/design-system/foundations/type-and-space.html.
-Check "card border #333333" ((Hex $col $cardTop) -eq '#333333') ("got " + (Hex $col $cardTop))
-Check "card fill #1C1C1C" ((Hex $col ($cardTop + (Du 20))) -eq '#1C1C1C') ("got " + (Hex $col ($cardTop + (Du 20))))
+Check "titlebar #14161B" ((Hex ([int]($W / 2)) ($top + (Du 20))) -eq '#14161B') ("got " + (Hex ([int]($W / 2)) ($top + (Du 20))))
+Check "body #14161B" ((Hex (Du 6) ($bodyTop + (Du 20))) -eq '#14161B') ("got " + (Hex (Du 6) ($bodyTop + (Du 20))))
+# Cards are glass: white 6% fill (#222428 on the body) inside a white 8% rim,
+# which lands near #333539 over the fill. See theme.rs `glass` / `glass_edge`.
+Check "card border ~#333539" (Like (Hex $col $cardTop) '#333539') ("got " + (Hex $col $cardTop))
+Check "card fill ~#222428" (Like (Hex $col ($cardTop + (Du 20))) '#222428') ("got " + (Hex $col ($cardTop + (Du 20))))
 
 # The Video card is one undivided surface now that the frame rate control is
 # gone. Scan its row right-to-left: no split-button hairline, and the card fill
@@ -194,14 +197,14 @@ $cardRight = 0
 if ($bands.Count -ge 2) {
   $mid = $bands[1].Top + (Du 32)
   for ($x = [int]($W / 2) - (Du 4); $x -gt (Du 20); $x--) {
-    if ((Hex $x $mid) -ne '#111111') { $cardRight = $x; break }
+    if ((Hex $x $mid) -ne '#14161B') { $cardRight = $x; break }
   }
   $divider = 0
   for ($x = $cardRight; $x -gt (Du 20); $x--) {
     if ((Hex $x $mid) -eq '#444444') { $divider = $x; break }
   }
   Check "the Video card has no split-button divider" ($divider -eq 0) "a #444444 divider is still drawn at x=$divider"
-  Check "card fill runs to the right edge" ((Hex ($cardRight - (Du 6)) $mid) -eq '#1C1C1C') ("got " + (Hex ($cardRight - (Du 6)) $mid))
+  Check "card fill runs to the right edge" (Like (Hex ($cardRight - (Du 6)) $mid) '#222428') ("got " + (Hex ($cardRight - (Du 6)) $mid))
 }
 
 # Segmented control: the active slot draws a 2px accent ring.
@@ -226,21 +229,21 @@ Write-Host ""
 Write-Host "Artifacts"
 if ($bands.Count -ge 3) {
   $chipTop = $bands[2].Top
-  $chipMid = $chipTop + (Du 18)
+  $chipMid = $chipTop + (Du 13)
   $chipL = 0
-  for ($x = (Du 6); $x -lt $W - (Du 6); $x++) { if ((Hex $x $chipMid) -ne '#111111') { $chipL = $x; break } }
+  for ($x = (Du 6); $x -lt $W - (Du 6); $x++) { if ((Hex $x $chipMid) -ne '#14161B') { $chipL = $x; break } }
   $chipR = 0
-  for ($x = $chipL; $x -lt $W - (Du 6); $x++) { if ((Hex $x $chipMid) -eq '#111111') { $chipR = $x - 1; break } }
+  for ($x = $chipL; $x -lt $W - (Du 6); $x++) { if ((Hex $x $chipMid) -eq '#14161B') { $chipR = $x - 1; break } }
   Check "footer chip found" ($chipL -gt 0 -and $chipR -gt $chipL) "measured x $chipL..$chipR"
 
   # A pill's radius is half its height, so top and bottom are only flat in the
   # middle - sampled at the centre, which is the one column on both that is.
   $chipC = [int](($chipL + $chipR) / 2)
   $chipBottom = $chipTop + $bands[2].Height - 1
-  Check "chip border left #333333" ((Hex $chipL $chipMid) -eq '#333333') ("got " + (Hex $chipL $chipMid))
-  Check "chip border right #333333" ((Hex $chipR $chipMid) -eq '#333333') ("got " + (Hex $chipR $chipMid))
-  Check "chip border top #333333" ((Hex $chipC $chipTop) -eq '#333333') ("got " + (Hex $chipC $chipTop))
-  Check "chip border bottom #333333" ((Hex $chipC $chipBottom) -eq '#333333') ("got " + (Hex $chipC $chipBottom))
+  Check "chip border left ~#333539" (Like (Hex $chipL $chipMid) '#333539') ("got " + (Hex $chipL $chipMid))
+  Check "chip border right ~#333539" (Like (Hex $chipR $chipMid) '#333539') ("got " + (Hex $chipR $chipMid))
+  Check "chip border top ~#333539" (Like (Hex $chipC $chipTop) '#333539') ("got " + (Hex $chipC $chipTop))
+  Check "chip border bottom ~#333539" (Like (Hex $chipC $chipBottom) '#333539') ("got " + (Hex $chipC $chipBottom))
 }
 
 Write-Host ""

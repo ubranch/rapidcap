@@ -1,10 +1,17 @@
+use std::sync::Arc;
+use std::time::Instant;
+
 use gpui::{
-    Animation, AnimationExt, App, AppContext as _, Bounds, Context, Entity, FocusHandle,
-    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render,
-    Role, Subscription, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
-    WindowOptions, actions, div, point, prelude::*, px, size,
+    Animation, AnimationExt, App, AppContext as _, Bounds, Context, CursorStyle, Entity,
+    FocusHandle, KeyBinding, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, Pixels, Point, Render, RenderImage, Role, StyledImage as _, Subscription, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, actions,
+    div, img, point, prelude::*, px, size,
 };
-use rapidcap_capture::{CaptureCommand, CaptureKind, CaptureState, CaptureTarget, PhysicalRegion};
+use rapidcap_capture::{
+    CaptureCommand, CaptureKind, CaptureState, CaptureTarget, FrozenScreen, PhysicalRegion,
+    hold_frozen, release_frozen,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::{
@@ -14,12 +21,35 @@ use crate::{
     motion,
     platform::{
         exclude_from_capture, monitor_containing, monitor_under_cursor, place_window,
-        virtual_screen, window_target_at,
+        virtual_screen,
+        window_rects::{self, WindowRect},
     },
     theme,
 };
 
-actions!(rapidcap_overlay, [CancelSelection]);
+actions!(
+    rapidcap_overlay,
+    [
+        CancelSelection,
+        ConfirmSelection,
+        CaptureMonitor,
+        NudgeLeft,
+        NudgeRight,
+        NudgeUp,
+        NudgeDown,
+        JumpLeft,
+        JumpRight,
+        JumpUp,
+        JumpDown,
+    ]
+);
+
+/// The desktop as it was when the overlay opened: the pixels the magnifier
+/// reads, and the same grab as a texture behind the scrim.
+struct Frozen {
+    screen: Arc<FrozenScreen>,
+    image: Arc<RenderImage>,
+}
 
 pub struct RegionOverlay {
     controller: Entity<AppController>,
@@ -30,7 +60,15 @@ pub struct RegionOverlay {
     monitor: PhysicalRegion,
     start: Option<Point<Pixels>>,
     current: Option<Point<Pixels>>,
+    /// Where the crosshair is: the mouse, or where the arrow keys moved it.
+    pointer: Option<Point<Pixels>>,
+    /// The arrow keys moved the drag's free corner after the last mouse move,
+    /// so a release without travel keeps that corner.
+    nudged: bool,
     hovered: Option<CaptureTarget>,
+    frozen: Option<Frozen>,
+    /// Top-level windows when the overlay opened, top-most first.
+    windows: Vec<WindowRect>,
     focus_handle: FocusHandle,
 }
 
@@ -41,50 +79,157 @@ impl RegionOverlay {
         controller: Entity<AppController>,
         kind: CaptureKind,
         monitor: PhysicalRegion,
+        frozen: Option<Frozen>,
+        windows: Vec<WindowRect>,
     ) -> Self {
         window.set_window_title(t("RapidCap Selection"));
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        // Closed any way but a confirmed pick - Esc in the main panel, a
+        // state change - the held grab must not feed a later screenshot.
+        // A confirmed pick has handed it to the capture already.
+        cx.on_release(|this, cx| {
+            if this.controller.read(cx).target().is_none() {
+                release_frozen();
+            }
+        })
+        .detach();
         Self {
             controller,
             kind,
             monitor,
             start: None,
             current: None,
+            pointer: None,
+            nudged: false,
             hovered: None,
+            frozen,
+            windows,
             focus_handle,
         }
     }
 
-    fn mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.start = Some(event.position);
         self.current = Some(event.position);
+        self.pointer = Some(event.position);
+        self.nudged = false;
+        // The arrows may have moved the crosshair off the window the cursor
+        // last hovered; the press picks the window under the press.
+        self.update_hovered(event.position, window);
         cx.notify();
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.start.is_some() && event.dragging() {
-            self.current = Some(event.position);
+        if let Some(start) = self.start
+            && event.dragging()
+        {
+            let end = drag_end(start, event.position, event.modifiers);
+            self.current = Some(end);
+            self.pointer = Some(end);
+            self.nudged = false;
         } else {
-            self.hovered = window_target_at(physical_point(
-                event.position,
-                &self.monitor,
-                window.scale_factor(),
-            ))
-            .ok();
+            self.pointer = Some(event.position);
+            self.update_hovered(event.position, window);
         }
         cx.notify();
+    }
+
+    /// The top-most snapshot window under the pointer, clipped to its display;
+    /// the whole display when no window is there.
+    fn update_hovered(&mut self, position: Point<Pixels>, window: &Window) {
+        let at = physical_point(position, &self.monitor, window.scale_factor());
+        let display = monitor_containing(&PhysicalRegion {
+            x: at.0,
+            y: at.1,
+            width: 0,
+            height: 0,
+        })
+        .ok()
+        .map(|(_, display)| display);
+        let hit = window_rects::topmost_at(&self.windows, at).cloned();
+        // macOS lists no windows up front; it hit-tests the live window list.
+        #[cfg(target_os = "macos")]
+        let hit = hit.or_else(|| match crate::platform::window_target_at(at).ok()? {
+            CaptureTarget::Window {
+                hwnd,
+                region,
+                process_name,
+            } => Some(WindowRect {
+                hwnd,
+                region,
+                process_name,
+            }),
+            CaptureTarget::Region(_) => None,
+        });
+        self.hovered = match (hit, display) {
+            (Some(hit), Some(display)) => {
+                window_rects::clip(&hit.region, &display).map(|region| CaptureTarget::Window {
+                    hwnd: hit.hwnd,
+                    region,
+                    process_name: hit.process_name,
+                })
+            }
+            (Some(hit), None) => Some(CaptureTarget::Window {
+                hwnd: hit.hwnd,
+                region: hit.region,
+                process_name: hit.process_name,
+            }),
+            (None, display) => display.map(CaptureTarget::Region),
+        };
+    }
+
+    /// The display holding `at`, in this overlay's logical pixels; the whole
+    /// overlay when no display claims it.
+    fn local_display(
+        &self,
+        at: (i32, i32),
+        scale_factor: f32,
+        viewport: gpui::Size<Pixels>,
+    ) -> Bounds<Pixels> {
+        match monitor_containing(&PhysicalRegion {
+            x: at.0,
+            y: at.1,
+            width: 0,
+            height: 0,
+        }) {
+            Ok((_, display)) => Bounds::new(
+                point(
+                    px((display.x - self.monitor.x) as f32 / scale_factor),
+                    px((display.y - self.monitor.y) as f32 / scale_factor),
+                ),
+                gpui::size(
+                    px(display.width as f32 / scale_factor),
+                    px(display.height as f32 / scale_factor),
+                ),
+            ),
+            Err(_) => Bounds::new(point(px(0.0), px(0.0)), viewport),
+        }
     }
 
     fn mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(start) = self.start else {
             return;
         };
+        let end = match self.current {
+            Some(current) if self.nudged => current,
+            _ => drag_end(start, event.position, event.modifiers),
+        };
+        self.finish(start, end, window, cx);
+    }
+
+    fn finish(
+        &mut self,
+        start: Point<Pixels>,
+        end: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let scale_factor = window.scale_factor();
         let Some(target) = selected_target(
             self.kind,
             physical_point(start, &self.monitor, scale_factor),
-            physical_point(event.position, &self.monitor, scale_factor),
+            physical_point(end, &self.monitor, scale_factor),
             self.hovered.as_ref(),
         ) else {
             self.start = None;
@@ -92,17 +237,95 @@ impl RegionOverlay {
             cx.notify();
             return;
         };
+        self.commit(target, window, cx);
+    }
+
+    fn commit(&mut self, target: CaptureTarget, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(frozen) = &self.frozen
+            && matches!(
+                self.kind,
+                CaptureKind::RegionScreenshot | CaptureKind::ActiveWindowScreenshot
+            )
+        {
+            hold_frozen(frozen.screen.clone());
+        }
         self.controller
             .update(cx, |controller, cx| controller.set_target(target, cx));
         window.remove_window();
     }
 
     fn cancel(&mut self, _: &CancelSelection, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_now(window, cx);
+    }
+
+    fn cancel_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        release_frozen();
         let _ = self.controller.update(cx, |controller, cx| {
             controller.dispatch(CaptureCommand::Cancel, cx)
         });
         window.remove_window();
     }
+
+    fn pointer_or_mouse(&self, window: &Window) -> Point<Pixels> {
+        self.pointer.unwrap_or_else(|| window.mouse_position())
+    }
+
+    /// Enter: the drag in progress, else the whole display under the crosshair.
+    fn confirm(&mut self, _: &ConfirmSelection, window: &mut Window, cx: &mut Context<Self>) {
+        match (self.start, self.current) {
+            (Some(start), Some(end)) => self.finish(start, end, window, cx),
+            _ => self.capture_monitor(&CaptureMonitor, window, cx),
+        }
+    }
+
+    /// Space: the whole monitor under the crosshair.
+    fn capture_monitor(&mut self, _: &CaptureMonitor, window: &mut Window, cx: &mut Context<Self>) {
+        let (x, y) = physical_point(
+            self.pointer_or_mouse(window),
+            &self.monitor,
+            window.scale_factor(),
+        );
+        match monitor_containing(&PhysicalRegion {
+            x,
+            y,
+            width: 0,
+            height: 0,
+        }) {
+            Ok((_, region)) => self.commit(CaptureTarget::Region(region), window, cx),
+            Err(error) => tracing::warn!(%error, "no monitor under the selection crosshair"),
+        }
+    }
+
+    /// Arrows: one physical pixel; Shift: ten. Moves the drag's free corner
+    /// while dragging, the crosshair otherwise.
+    fn nudge(&mut self, dx: f32, dy: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let scale_factor = window.scale_factor();
+        let step =
+            |at: Point<Pixels>| point(at.x + px(dx / scale_factor), at.y + px(dy / scale_factor));
+        if let Some(current) = self.current {
+            let moved = step(current);
+            self.current = Some(moved);
+            self.pointer = Some(moved);
+            self.nudged = true;
+        } else {
+            let moved = step(self.pointer_or_mouse(window));
+            self.pointer = Some(moved);
+            self.update_hovered(moved, window);
+        }
+        cx.notify();
+    }
+}
+
+/// The drag's free corner; Shift squares it on the longer side.
+fn drag_end(start: Point<Pixels>, end: Point<Pixels>, modifiers: Modifiers) -> Point<Pixels> {
+    if !modifiers.shift {
+        return end;
+    }
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    let side = dx.abs().max(dy.abs());
+    let signed = |delta: Pixels| if delta < px(0.0) { -side } else { side };
+    point(start.x + signed(dx), start.y + signed(dy))
 }
 
 impl Render for RegionOverlay {
@@ -111,17 +334,45 @@ impl Render for RegionOverlay {
         // Windows hands it the DPI of whichever one holds most of it, and that
         // arrives as a `WM_DPICHANGED` after the window is already up.
         let scale_factor = window.scale_factor();
-        let mut root = div()
-            .id("region-overlay")
-            .key_context("RapidCapOverlay")
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::cancel))
-            .relative()
-            .size_full()
-            .bg(theme::overlay_scrim())
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
-            .on_mouse_move(cx.listener(Self::mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up));
+        let viewport = window.viewport_size();
+        let mut root = theme::ui_text(
+            div()
+                .id("region-overlay")
+                .key_context("RapidCapOverlay")
+                .track_focus(&self.focus_handle)
+                .on_action(cx.listener(Self::cancel))
+                .on_action(cx.listener(Self::confirm))
+                .on_action(cx.listener(Self::capture_monitor))
+                .on_action(cx.listener(|this, _: &NudgeLeft, w, cx| this.nudge(-1.0, 0.0, w, cx)))
+                .on_action(cx.listener(|this, _: &NudgeRight, w, cx| this.nudge(1.0, 0.0, w, cx)))
+                .on_action(cx.listener(|this, _: &NudgeUp, w, cx| this.nudge(0.0, -1.0, w, cx)))
+                .on_action(cx.listener(|this, _: &NudgeDown, w, cx| this.nudge(0.0, 1.0, w, cx)))
+                .on_action(cx.listener(|this, _: &JumpLeft, w, cx| this.nudge(-10.0, 0.0, w, cx)))
+                .on_action(cx.listener(|this, _: &JumpRight, w, cx| this.nudge(10.0, 0.0, w, cx)))
+                .on_action(cx.listener(|this, _: &JumpUp, w, cx| this.nudge(0.0, -10.0, w, cx)))
+                .on_action(cx.listener(|this, _: &JumpDown, w, cx| this.nudge(0.0, 10.0, w, cx)))
+                .relative()
+                .size_full()
+                .cursor(CursorStyle::Crosshair)
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _: &MouseDownEvent, window, cx| this.cancel_now(window, cx)),
+                )
+                .on_mouse_move(cx.listener(Self::mouse_move))
+                .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up)),
+        );
+
+        if let Some(frozen) = &self.frozen {
+            root = root.child(
+                img(frozen.image.clone())
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .size_full()
+                    .object_fit(ObjectFit::Fill),
+            );
+        }
 
         // A press with no travel is a window pick, not a region. Ask the same
         // question the mouse-up will ask, so pressing on a window keeps its
@@ -134,136 +385,509 @@ impl Render for RegionOverlay {
                 physical_point(*current, &self.monitor, scale_factor),
             )
         });
+        let drag_size = drag.map(|(start, current)| {
+            format!(
+                "{} × {}",
+                ((start.x - current.x).abs().as_f32() * scale_factor).round() as u32,
+                ((start.y - current.y).abs().as_f32() * scale_factor).round() as u32
+            )
+        });
 
-        if let Some((start, current)) = drag {
+        let hole = if let Some((start, current)) = drag {
             let left = start.x.min(current.x);
             let top = start.y.min(current.y);
             let width = (start.x - current.x).abs();
             let height = (start.y - current.y).abs();
-            root = root.child(
-                div()
-                    .absolute()
-                    .left(left)
-                    .top(top)
-                    .w(width)
-                    .h(height)
-                    .border_2()
-                    .border_color(theme::accent())
-                    .bg(theme::overlay_drag_fill())
-                    .child(float_label(format!(
-                        "{} × {}",
-                        (width.as_f32() * scale_factor).round() as u32,
-                        (height.as_f32() * scale_factor).round() as u32
-                    )))
-                    .child(
-                        drag_handle()
-                            .left(theme::u(HANDLE_INSET))
-                            .top(theme::u(HANDLE_INSET)),
-                    )
-                    .child(
-                        drag_handle()
-                            .right(theme::u(HANDLE_INSET))
-                            .top(theme::u(HANDLE_INSET)),
-                    )
-                    .child(
-                        drag_handle()
-                            .left(theme::u(HANDLE_INSET))
-                            .bottom(theme::u(HANDLE_INSET)),
-                    )
-                    .child(
-                        drag_handle()
-                            .right(theme::u(HANDLE_INSET))
-                            .bottom(theme::u(HANDLE_INSET)),
-                    ),
-            );
+            Some((
+                Bounds::new(point(left, top), gpui::size(width, height)),
+                drag_size.unwrap_or_default(),
+            ))
         } else if let Some(target) = &self.hovered {
             let (region, label) = match target {
                 CaptureTarget::Window {
                     region,
                     process_name,
                     ..
-                } => (region, process_name.as_str()),
-                CaptureTarget::Region(_) => unreachable!(),
+                } if !process_name.is_empty() => (
+                    region,
+                    format!("{process_name} · {} × {}", region.width, region.height),
+                ),
+                CaptureTarget::Window { region, .. } | CaptureTarget::Region(region) => {
+                    (region, format!("{} × {}", region.width, region.height))
+                }
             };
-            root = root.child(
+            Some((
+                Bounds::new(
+                    point(
+                        px((region.x - self.monitor.x) as f32 / scale_factor),
+                        px((region.y - self.monitor.y) as f32 / scale_factor),
+                    ),
+                    gpui::size(
+                        px(region.width as f32 / scale_factor),
+                        px(region.height as f32 / scale_factor),
+                    ),
+                ),
+                label,
+            ))
+        } else {
+            None
+        };
+
+        match hole {
+            Some((rect, badge)) => {
+                let centre = physical_point(rect.center(), &self.monitor, scale_factor);
+                let screen = self.local_display(centre, scale_factor, viewport);
+                root = root
+                    .child(scrim_with_hole(rect, viewport))
+                    .child(selection_edge(rect))
+                    .child(size_badge(rect, badge, screen));
+            }
+            None => {
+                root = root.child(div().absolute().size_full().bg(overlay_scrim()));
+            }
+        }
+
+        let pointer = self.pointer_or_mouse(window);
+        let (x, y) = physical_point(pointer, &self.monitor, scale_factor);
+        root = root.children(crosshair(pointer, viewport));
+        if let Some(frozen) = &self.frozen {
+            // The size has its own badge under the selection; the magnifier
+            // keeps the cursor position, so the two never say the same thing.
+            let readout = format!("X {x}  Y {y}");
+            let screen = self.local_display((x, y), scale_factor, viewport);
+            root = root.child(magnifier(&frozen.screen, (x, y), pointer, screen, readout));
+        }
+
+        root.child(hint_line(
+            if self.kind == CaptureKind::ActiveWindowScreenshot {
+                t("Click a window to capture it · Esc to cancel")
+            } else {
+                t("Enter to capture · Esc to cancel")
+            },
+        ))
+    }
+}
+
+/// Full-screen 1px crosshair: white 60% on a 1px black 30% shadow.
+fn crosshair(at: Point<Pixels>, viewport: gpui::Size<Pixels>) -> [gpui::Div; 4] {
+    let line = |shadow: bool, horizontal: bool| {
+        let offset = if shadow { px(1.0) } else { px(0.0) };
+        let color = if shadow {
+            gpui::rgba(0x0000004d)
+        } else {
+            gpui::rgba(0xffffff99)
+        };
+        let base = div().absolute().bg(color);
+        if horizontal {
+            base.left_0()
+                .top(at.y.floor() + offset)
+                .w(viewport.width)
+                .h(px(1.0))
+        } else {
+            base.top_0()
+                .left(at.x.floor() + offset)
+                .h(viewport.height)
+                .w(px(1.0))
+        }
+    };
+    [
+        line(true, true),
+        line(true, false),
+        line(false, true),
+        line(false, false),
+    ]
+}
+
+/// Source pixels on each side of the magnifier: 15 x 15 around the cursor.
+const LOUPE_PIXELS: i32 = 15;
+/// Each source pixel drawn this many logical pixels wide: 15 x 8 = 120.
+const LOUPE_ZOOM: f32 = 8.0;
+/// Gap between the cursor and the magnifier.
+const LOUPE_GAP: f32 = 20.0;
+/// Room under the magnifier for its readout.
+const LOUPE_READOUT: f32 = 28.0;
+
+/// Where the magnifier's top-left goes: below-right of the cursor, flipped to
+/// the other side of it on an axis where it would run off the cursor's display.
+fn loupe_origin(at: Point<Pixels>, screen: Bounds<Pixels>) -> Point<Pixels> {
+    let side = px(LOUPE_PIXELS as f32 * LOUPE_ZOOM);
+    let gap = px(LOUPE_GAP);
+    let height = side + px(LOUPE_READOUT);
+    let x = if at.x + gap + side > screen.right() {
+        at.x - gap - side
+    } else {
+        at.x + gap
+    };
+    let y = if at.y + gap + height > screen.bottom() {
+        at.y - gap - height
+    } else {
+        at.y + gap
+    };
+    point(x, y)
+}
+
+/// 15 x 15 source pixels around `source` at 8x, a faint pixel grid, the centre
+/// pixel outlined, and the readout under it.
+fn magnifier(
+    screen: &FrozenScreen,
+    source: (i32, i32),
+    at: Point<Pixels>,
+    display: Bounds<Pixels>,
+    readout: String,
+) -> gpui::Div {
+    let cell = px(LOUPE_ZOOM);
+    let side = px(LOUPE_PIXELS as f32 * LOUPE_ZOOM);
+    let half = LOUPE_PIXELS / 2;
+    let origin = loupe_origin(at, display);
+    let mut grid = div().flex().flex_wrap().w(side).h(side);
+    for row in -half..=half {
+        for column in -half..=half {
+            let [b, g, r, _] = screen
+                .pixel(source.0 + column, source.1 + row)
+                .unwrap_or([0, 0, 0, 255]);
+            grid = grid.child(
                 div()
-                    .absolute()
-                    .left(px((region.x - self.monitor.x) as f32 / scale_factor))
-                    .top(px((region.y - self.monitor.y) as f32 / scale_factor))
-                    .w(px(region.width as f32 / scale_factor))
-                    .h(px(region.height as f32 / scale_factor))
-                    .border_2()
-                    .border_color(theme::accent())
-                    .bg(theme::overlay_window_fill())
-                    .child(float_label(label.to_owned())),
+                    .size(cell)
+                    .bg(gpui::rgb(u32::from_be_bytes([0, r, g, b])))
+                    .border_r_1()
+                    .border_b_1()
+                    .border_color(gpui::rgba(0xffffff26)),
             );
         }
-        root = root.child(
-            float_label(
-                if self.kind == CaptureKind::ActiveWindowScreenshot {
-                    t("Click window · Esc cancel")
-                } else {
-                    t("Click window or drag region · Esc cancel")
-                }
-                .to_string(),
-            )
-            .top(theme::u(18.0))
-            .right(theme::u(18.0))
-            .left_auto(),
-        );
-        root
     }
+    let centre = div()
+        .absolute()
+        .left(cell * half as f32 - px(1.0))
+        .top(cell * half as f32 - px(1.0))
+        .size(cell + px(2.0))
+        .border_1()
+        .border_color(gpui::black())
+        .child(div().size_full().border_1().border_color(gpui::white()));
+    div()
+        .absolute()
+        .left(origin.x)
+        .top(origin.y)
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            div()
+                .relative()
+                .size(side + px(2.0))
+                .border_1()
+                .border_color(gpui::rgba(0xffffff99))
+                .bg(gpui::black())
+                .child(grid)
+                .child(centre),
+        )
+        .child(
+            float_label(readout)
+                .px(px(8.0))
+                .py(px(3.0))
+                .font_features(theme::tabular()),
+        )
 }
 
 /// How long the recording bar waits, pointer away, before it fades.
 const HUD_FADE_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// One glyph size for every HUD button, whatever the button does.
-const HUD_ICON: f32 = 14.0;
+/// HUD button glyph. The Mac draws 9.5; GPUI snaps icon sizes to whole pixels.
+const HUD_ICON: f32 = 10.0;
 /// A HUD button that is present but cannot be pressed yet.
-const HUD_DISABLED_OPACITY: f32 = 0.35;
+const HUD_DISABLED_OPACITY: f32 = 0.4;
+/// HUD buttons are 28 square inside the 34 pill.
+const HUD_BUTTON: f32 = 28.0;
+/// Status plus four buttons: `● 00:12 | Pause | Restart | Delete | Stop`.
+const HUD_PILL_W: f32 = 248.0;
+/// A first click on Restart or Delete arms it; a second one inside this
+/// window confirms. A popover does not fit the HUD's letterbox window.
+const HUD_CONFIRM_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Half the grip hangs outside the rect, so it straddles the 2px border rather
-/// than sitting inside the selection and covering the pixels being chosen.
-const HANDLE_INSET: f32 = -4.0;
-
-/// Corner grip. Only the drag rect gets these - a window hover is not resizable,
-/// so grips there would promise an edge the user cannot move.
-fn drag_handle() -> gpui::Div {
-    div()
-        .absolute()
-        .size(theme::u(theme::HANDLE))
-        .rounded(theme::u(1.0))
-        .bg(theme::text_primary())
+/// The two HUD buttons that throw the take away, and so ask twice.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HudAction {
+    Restart,
+    Delete,
 }
 
-/// One shape for both overlay labels. They share a screen during a drag, so a
-/// size badge and a hint pill with different heights sit on different baselines
-/// and read as two unrelated things.
-fn float_label(text: String) -> gpui::Div {
+impl HudAction {
+    fn command(self) -> CaptureCommand {
+        match self {
+            Self::Restart => CaptureCommand::Restart,
+            Self::Delete => CaptureCommand::Discard,
+        }
+    }
+
+    /// What the status well asks while the button is armed.
+    fn question(self) -> &'static str {
+        match self {
+            Self::Restart => t("Restart?"),
+            Self::Delete => t("Delete?"),
+        }
+    }
+}
+
+/// The Mac's selection scrim: black 42%.
+fn overlay_scrim() -> gpui::Hsla {
+    gpui::rgba(0x0000006b).into()
+}
+
+/// Corner radius of the clear selection hole.
+const HOLE_RADIUS: f32 = 10.0;
+/// The accent edge around the hole, drawn just outside it.
+const HOLE_EDGE: f32 = 2.0;
+
+/// The scrim with the selection cut out of it.
+///
+/// GPUI cannot subtract shapes, but it draws a border's inner corner at the
+/// outer radius minus the border width. So one box, grown past every screen
+/// edge by a border as wide as the screen, leaves exactly a rounded-10 hole
+/// where the selection is - nothing painted inside it.
+fn scrim_with_hole(rect: Bounds<Pixels>, viewport: gpui::Size<Pixels>) -> gpui::Div {
+    let spread = viewport.width.max(viewport.height);
     div()
         .absolute()
-        .top(theme::u(theme::GAP))
-        .left(theme::u(theme::GAP))
-        .h(theme::u(theme::FLOAT_H))
-        .px(theme::u(11.0))
-        .flex()
-        .items_center()
-        .rounded(theme::u(theme::RADIUS))
-        .border_2()
-        .border_color(theme::border_card())
-        .bg(theme::overlay_float())
-        .text_color(theme::text_primary())
-        .text_size(theme::u(13.0))
+        .left(rect.origin.x - spread)
+        .top(rect.origin.y - spread)
+        .w(rect.size.width + spread * 2.0)
+        .h(rect.size.height + spread * 2.0)
+        .border(spread)
+        .border_color(overlay_scrim())
+        .rounded(spread + theme::u(HOLE_RADIUS))
+}
+
+/// 2px accent ring hugging the hole, so its inner edge meets the hole's curve.
+fn selection_edge(rect: Bounds<Pixels>) -> gpui::Div {
+    let edge = theme::u(HOLE_EDGE);
+    div()
+        .absolute()
+        .left(rect.origin.x - edge)
+        .top(rect.origin.y - edge)
+        .w(rect.size.width + edge * 2.0)
+        .h(rect.size.height + edge * 2.0)
+        .border(edge)
+        .border_color(theme::accent())
+        .rounded(theme::u(HOLE_RADIUS + HOLE_EDGE))
+}
+
+/// One look for both overlay labels: 12 medium white on black 60%, a capsule
+/// with no border, as the Mac draws them.
+fn float_label(text: String) -> gpui::Div {
+    div()
+        .flex_none()
+        .rounded(theme::u(theme::RADIUS_PILL))
+        .bg(gpui::rgba(0x00000099))
+        .text_color(gpui::white())
+        .text_size(theme::u(theme::TEXT_SECONDARY))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .whitespace_nowrap()
         .child(text)
 }
 
+/// Size badge: centred under the selection, 18 below it; inside the
+/// selection's bottom edge when that would run off the display.
+fn size_badge(rect: Bounds<Pixels>, text: String, screen: Bounds<Pixels>) -> gpui::Div {
+    let below = rect.bottom() + theme::u(18.0);
+    let badge = div()
+        .absolute()
+        .left(rect.origin.x)
+        .w(rect.size.width)
+        .flex()
+        .justify_center();
+    let badge = if below + theme::u(BADGE_H) <= screen.bottom() {
+        badge.top(below)
+    } else {
+        badge
+            .top(rect.origin.y)
+            .h(rect.size.height)
+            .items_end()
+            .pb(theme::u(18.0))
+    };
+    badge.child(
+        float_label(text)
+            .px(theme::u(10.0))
+            .py(theme::u(4.0))
+            .font_features(theme::tabular()),
+    )
+}
+
+/// Room the size badge needs below its top edge: label text plus padding.
+const BADGE_H: f32 = 26.0;
+
+/// Hint: horizontally centred, near the bottom of the screen.
+fn hint_line(text: &str) -> gpui::Div {
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom(theme::u(48.0))
+        .flex()
+        .justify_center()
+        .child(
+            float_label(text.to_string())
+                .px(theme::u(14.0))
+                .py(theme::u(7.0)),
+        )
+}
+
 pub fn overlay_key_bindings() -> Vec<KeyBinding> {
-    vec![KeyBinding::new(
-        "escape",
-        CancelSelection,
-        Some("RapidCapOverlay"),
-    )]
+    let context = Some("RapidCapOverlay");
+    vec![
+        KeyBinding::new("escape", CancelSelection, context),
+        KeyBinding::new("enter", ConfirmSelection, context),
+        KeyBinding::new("space", CaptureMonitor, context),
+        KeyBinding::new("left", NudgeLeft, context),
+        KeyBinding::new("right", NudgeRight, context),
+        KeyBinding::new("up", NudgeUp, context),
+        KeyBinding::new("down", NudgeDown, context),
+        KeyBinding::new("shift-left", JumpLeft, context),
+        KeyBinding::new("shift-right", JumpRight, context),
+        KeyBinding::new("shift-up", JumpUp, context),
+        KeyBinding::new("shift-down", JumpDown, context),
+    ]
+}
+
+/// Grab the desktop before the overlay covers it. `None` - and a live overlay
+/// over a live screen, as before - when the grab fails.
+fn freeze(cx: &mut App, monitor: &PhysicalRegion) -> Option<Frozen> {
+    #[cfg(windows)]
+    {
+        // The panel's minimize is still queued, so it would be in the grab.
+        let hidden = hide_for_freeze(cx);
+        let screen = grab(monitor);
+        reminimize(&hidden);
+        screen
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (cx, monitor, Instant::now());
+        None
+    }
+}
+
+/// Visible RapidCap windows, hidden now rather than when the queued
+/// `ShowWindowAsync` runs, and gone from the composed desktop once DWM has
+/// drawn one frame without them. Listed through Win32, not `cx.windows()`:
+/// the window that triggered the capture is mid-update here, so updating it
+/// fails and the panel would stay in the grab.
+#[cfg(windows)]
+pub(crate) fn hide_for_freeze(_cx: &mut App) -> Vec<isize> {
+    use windows::{
+        Win32::{
+            Foundation::{HWND, LPARAM},
+            Graphics::Dwm::DwmFlush,
+            System::Threading::GetCurrentThreadId,
+            UI::WindowsAndMessaging::{
+                EnumThreadWindows, IsIconic, IsWindowVisible, SW_HIDE, ShowWindow,
+            },
+        },
+        core::BOOL,
+    };
+    unsafe extern "system" fn visit(hwnd: HWND, found: LPARAM) -> BOOL {
+        // SAFETY: `found` is the `Vec` passed below, alive for the whole walk.
+        let found = unsafe { &mut *(found.0 as *mut Vec<isize>) };
+        if unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() } {
+            found.push(hwnd.0 as isize);
+        }
+        true.into()
+    }
+    let mut hidden: Vec<isize> = Vec::new();
+    // SAFETY: every GPUI window lives on this, the UI thread.
+    let _ = unsafe {
+        EnumThreadWindows(
+            GetCurrentThreadId(),
+            Some(visit),
+            LPARAM(&raw mut hidden as isize),
+        )
+    };
+    for &hwnd in &hidden {
+        let hwnd = HWND(hwnd as *mut _);
+        // A fading hide keeps the window in the composed desktop for a few
+        // frames, and the grab below would catch it mid-fade.
+        set_transitions(hwnd, false);
+        // SAFETY: the window belongs to this process, on its UI thread.
+        let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+    }
+    if !hidden.is_empty() {
+        let _ = unsafe { DwmFlush() };
+    }
+    hidden
+}
+
+/// DWM's open, close, hide and minimize animations for one window.
+#[cfg(windows)]
+fn set_transitions(hwnd: windows::Win32::Foundation::HWND, on: bool) {
+    use windows::{
+        Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute},
+        core::BOOL,
+    };
+    let disabled = BOOL::from(!on);
+    // SAFETY: a BOOL-sized attribute, read from a live local.
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw const disabled).cast(),
+            size_of::<BOOL>() as u32,
+        )
+    };
+}
+
+/// Back to the state each window had: the panel to the minimized state the
+/// caller asked for (a hidden panel is one `activate_window` cannot bring
+/// back), every other window - Preview, Editor - shown as it was, unfocused.
+#[cfg(windows)]
+pub(crate) fn reminimize(hidden: &[isize]) {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{SW_SHOWMINNOACTIVE, SW_SHOWNA, ShowWindow},
+    };
+    let panel = crate::platform::panel_handle();
+    for &handle in hidden {
+        let hwnd = HWND(handle as *mut _);
+        let show = if Some(handle) == panel {
+            SW_SHOWMINNOACTIVE
+        } else {
+            SW_SHOWNA
+        };
+        // SAFETY: as in `hide_for_freeze`.
+        let _ = unsafe { ShowWindow(hwnd, show) };
+        set_transitions(hwnd, true);
+    }
+}
+
+#[cfg(windows)]
+fn grab(monitor: &PhysicalRegion) -> Option<Frozen> {
+    {
+        let started = Instant::now();
+        let screen = match rapidcap_capture::freeze_screen(monitor) {
+            Ok(screen) => screen,
+            Err(error) => {
+                tracing::warn!(%error, "could not freeze the screen for the selection overlay");
+                return None;
+            }
+        };
+        let grabbed = started.elapsed();
+        // GPUI's `RenderImage` is BGRA already, so the bytes go in untouched.
+        let image = image::RgbaImage::from_raw(
+            screen.frame.width,
+            screen.frame.height,
+            screen.frame.bytes.clone(),
+        )?;
+        let image = Arc::new(RenderImage::new(vec![image::Frame::new(image)]));
+        tracing::info!(
+            grab_ms = grabbed.as_millis() as u64,
+            total_ms = started.elapsed().as_millis() as u64,
+            width = screen.frame.width,
+            height = screen.frame.height,
+            "froze the screen for the selection overlay"
+        );
+        Some(Frozen {
+            screen: Arc::new(screen),
+            image,
+        })
+    }
 }
 
 pub fn open_region_overlay(
@@ -289,6 +913,14 @@ pub fn open_region_overlay(
         .ok_or_else(|| anyhow::anyhow!("no display available"))?;
     let bounds: Bounds<Pixels> = display.bounds();
     let placement = monitor.clone();
+    let started = Instant::now();
+    let windows = window_rects::visible_windows();
+    tracing::info!(
+        count = windows.len(),
+        micros = started.elapsed().as_micros() as u64,
+        "listed windows for the selection overlay"
+    );
+    let frozen = freeze(cx, &monitor);
     let handle = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -304,7 +936,9 @@ pub fn open_region_overlay(
             app_id: Some("com.inspire.rapidcap.selection".into()),
             ..Default::default()
         },
-        |window, cx| cx.new(|cx| RegionOverlay::new(window, cx, controller, kind, monitor)),
+        |window, cx| {
+            cx.new(|cx| RegionOverlay::new(window, cx, controller, kind, monitor, frozen, windows))
+        },
     )?;
     // Measured: GPUI treats `window_bounds` as the outer frame, so a window
     // asked to cover a 2560x1440 monitor came out 2576x1448 with its client
@@ -336,7 +970,6 @@ pub fn open_region_overlay(
 
 pub struct RecordingHud {
     controller: Entity<AppController>,
-    target: CaptureTarget,
     countdown_since: std::time::Instant,
     /// Last time the pointer was over the bar. Drives the idle fade.
     pointer_seen: std::time::Instant,
@@ -344,15 +977,18 @@ pub struct RecordingHud {
     /// back from, and a 240ms ramp up to full on the very first frame would be
     /// 240ms of a dimmed bar over something the user is recording right now.
     has_faded: bool,
+    /// The button waiting for its confirming click, and when it was armed.
+    armed: Option<(HudAction, std::time::Instant)>,
+    /// The label of the button under the pointer, shown in the status well:
+    /// a GPUI tooltip would be clipped by the HUD's small window.
+    hovered: Option<&'static str>,
+    focus: FocusHandle,
+    focused: bool,
     _subscription: Subscription,
 }
 
 impl RecordingHud {
-    fn new(
-        cx: &mut Context<Self>,
-        controller: Entity<AppController>,
-        target: CaptureTarget,
-    ) -> Self {
+    fn new(cx: &mut Context<Self>, controller: Entity<AppController>) -> Self {
         let subscription = cx.observe(&controller, |_this, _, cx| cx.notify());
         let opened = std::time::Instant::now();
         cx.spawn(async move |this, cx| {
@@ -374,10 +1010,13 @@ impl RecordingHud {
         .detach();
         Self {
             controller,
-            target,
             countdown_since: opened,
             pointer_seen: opened,
             has_faded: false,
+            armed: None,
+            hovered: None,
+            focus: cx.focus_handle(),
+            focused: false,
             _subscription: subscription,
         }
     }
@@ -399,27 +1038,70 @@ impl RecordingHud {
             .controller
             .update(cx, |controller, cx| controller.dispatch(command, cx));
     }
+
+    /// First click arms `action`, a second within two seconds runs it.
+    fn confirm(&mut self, action: HudAction, cx: &mut Context<Self>) {
+        if self.armed_action() == Some(action) {
+            self.armed = None;
+            let _ = self.controller.update(cx, |controller, cx| {
+                controller.dispatch(action.command(), cx)
+            });
+            return;
+        }
+        self.armed = Some((action, std::time::Instant::now()));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(HUD_CONFIRM_WINDOW).await;
+            let _ = this.update(cx, |_this, cx| cx.notify());
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn armed_action(&self) -> Option<HudAction> {
+        self.armed
+            .filter(|(_, since)| since.elapsed() < HUD_CONFIRM_WINDOW)
+            .map(|(action, _)| action)
+    }
+
+    fn hover(&mut self, label: &'static str, hovered: bool, cx: &mut Context<Self>) {
+        if hovered {
+            self.hovered = Some(label);
+        } else if self.hovered == Some(label) {
+            self.hovered = None;
+        }
+        cx.notify();
+    }
 }
 
 impl Render for RecordingHud {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Focused once, so Esc reaches the bar during the countdown.
+        if !self.focused {
+            self.focused = true;
+            self.focus.focus(window, cx);
+        }
         let state = self.controller.read(cx).state().clone();
-        let target = match &self.target {
-            CaptureTarget::Region(region) => format!("{} × {}", region.width, region.height),
-            CaptureTarget::Window { process_name, .. } => process_name.clone(),
-        };
         let HudFace {
             status,
+            clock,
             pause_label,
             pause_icon,
             can_pause,
             dot,
         } = hud_face(
             &state,
-            &target,
             self.countdown_since.elapsed().as_secs() as u8,
             self.controller.read(cx).recording_elapsed().as_secs(),
         );
+        // Restart and Delete only mean something once a take exists.
+        let armed = self.armed_action().filter(|_| can_pause);
+        // An armed button's question, else the hovered button's name, wins
+        // the well; the clock is one glance at the pill away either way.
+        let (status, clock) = match (armed, self.hovered) {
+            (Some(action), _) => (action.question().to_string(), false),
+            (None, Some(label)) => (label.to_string(), false),
+            (None, None) => (status, clock),
+        };
         // Long recordings stop feeling watched: after three quiet seconds the
         // contents drop to 55% and come back on hover. Only while something is
         // running - a countdown is asking a question and has to stay legible.
@@ -439,7 +1121,8 @@ impl Render for RecordingHud {
         let pulsing = matches!(state, CaptureState::Recording(_));
         // The window is a transparent letterbox; the pill inside it is what the
         // user sees, so it can size to its content the way the spec asks.
-        div()
+        theme::ui_text(div())
+            .track_focus(&self.focus)
             .size_full()
             .flex()
             .items_center()
@@ -448,6 +1131,18 @@ impl Render for RecordingHud {
                 this.pointer_seen = std::time::Instant::now();
                 cx.notify();
             }))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    if matches!(
+                        this.controller.read(cx).state(),
+                        CaptureState::Countdown(..)
+                    ) {
+                        this.stop(cx);
+                    } else if this.armed.take().is_some() {
+                        cx.notify();
+                    }
+                }
+            }))
             .child(
                 div()
                     .id("recording-hud")
@@ -455,20 +1150,20 @@ impl Render for RecordingHud {
                     .role(Role::Application)
                     .aria_label(t("RapidCap recording controls"))
                     .h(theme::u(theme::HUD_H))
-                    .w(theme::u(theme::HUD_W))
+                    .w(theme::u(HUD_PILL_W))
                     .flex()
                     .items_center()
                     .rounded(theme::u(theme::RADIUS_PILL))
-                    .border_2()
-                    .border_color(theme::border_card())
-                    .bg(theme::hud_bg())
-                    // Windows only. On macOS the pill sits on frosted glass in a
-                    // transparent window, and a 28px drop shadow there has
-                    // nothing to land on but the footage: it read as a dark
-                    // smudge around the bar rather than as elevation.
-                    .when(cfg!(not(target_os = "macos")), |pill| {
-                        pill.shadow(theme::floating())
-                    })
+                    .border_1()
+                    .border_color(theme::glass_edge())
+                    .bg(theme::hud_glass())
+                    .shadow(vec![gpui::BoxShadow {
+                        color: gpui::rgba(0x0000004d).into(),
+                        offset: point(theme::u(0.0), theme::u(4.0)),
+                        blur_radius: theme::u(12.0),
+                        spread_radius: theme::u(0.0),
+                        inset: false,
+                    }])
                     .text_color(theme::text_primary())
                     .child(
                         // Everything the idle fade applies to, in one element.
@@ -479,7 +1174,8 @@ impl Render for RecordingHud {
                             .flex()
                             .items_center()
                             .gap(theme::u(4.0))
-                            .p(theme::u(4.0))
+                            .pl(theme::u(10.0))
+                            .pr(theme::u(5.0))
                             .child(
                                 div()
                                     .id("recording-hud-status")
@@ -487,33 +1183,43 @@ impl Render for RecordingHud {
                                     .role(Role::Status)
                                     .aria_label(status.clone())
                                     // Takes whatever the fixed-width pill has left over,
-                                    // and clips rather than pushes: a long window title
-                                    // must not be able to move the buttons.
+                                    // and clips rather than pushes: a long status must
+                                    // not be able to move the buttons.
                                     .flex_1()
                                     .min_w(theme::u(0.0))
                                     .overflow_hidden()
                                     .flex()
                                     .items_center()
-                                    // Centred inside that leftover space. The pill is a
-                                    // fixed width so the buttons cannot slide out from
-                                    // under the pointer mid-recording, which left a
-                                    // running clock - `00:27`, five glyphs - stranded
-                                    // against the left edge with the rest of the bar
-                                    // empty. A countdown line fills the space and
-                                    // ellipsises, so centring is a no-op there.
+                                    // Centred inside that leftover space, so a short
+                                    // running clock is not stranded on the left edge.
                                     .justify_center()
-                                    .gap(theme::u(7.0))
-                                    // Symmetric, or the centre sits 2px left of it.
-                                    .px(theme::u(8.0))
-                                    .text_size(theme::u(13.0))
+                                    .gap(theme::u(6.0))
                                     .text_ellipsis()
-                                    .child(motion::status_dot("hud-pulse", 8.0, dot, pulsing))
-                                    .child(status),
+                                    .map(|row| {
+                                        if clock {
+                                            row.text_size(theme::u(theme::TEXT_SECONDARY))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .font_features(theme::tabular())
+                                        } else {
+                                            row.text_size(theme::u(theme::TEXT_CAPTION))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme::text_secondary())
+                                        }
+                                    })
+                                    // The dot keeps its size; the text gives way
+                                    // and ends in an ellipsis.
+                                    .child(div().flex_none().child(motion::status_dot(
+                                        "hud-pulse",
+                                        theme::STATUS_DOT,
+                                        dot,
+                                        pulsing,
+                                    )))
+                                    .child(div().min_w(theme::u(0.0)).truncate().child(status)),
                             )
-                            // Both buttons exist in every state. Dropping the pause
-                            // button during the countdown used to slide the stop button
-                            // sideways at the exact moment the pointer was heading for
-                            // it; it greys out instead.
+                            // Every button exists in every state. Dropping one
+                            // during the countdown used to slide the stop button
+                            // sideways at the exact moment the pointer was heading
+                            // for it; they grey out instead.
                             .child(
                                 hud_button(
                                     "rapidcap.hud-pause",
@@ -522,22 +1228,57 @@ impl Render for RecordingHud {
                                     false,
                                     can_pause,
                                 )
+                                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                    this.hover(pause_label, *hovered, cx)
+                                }))
                                 .when(can_pause, |button| {
                                     button.on_click(
                                         cx.listener(|this, _, _, cx| this.toggle_pause(cx)),
                                     )
                                 }),
                             )
-                            .child(
-                                hud_button(
-                                    "rapidcap.hud-stop",
-                                    if can_pause { t("Stop") } else { t("Cancel") },
-                                    Icon::Stop,
-                                    true,
-                                    true,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+                            .children(
+                                [
+                                    (
+                                        HudAction::Restart,
+                                        "rapidcap.hud-restart",
+                                        t("Restart recording"),
+                                        Icon::Restart,
+                                    ),
+                                    (
+                                        HudAction::Delete,
+                                        "rapidcap.hud-delete",
+                                        t("Delete recording"),
+                                        Icon::Delete,
+                                    ),
+                                ]
+                                .map(
+                                    |(action, id, label, icon)| {
+                                        hud_button(id, label, icon, false, can_pause)
+                                            .when(armed == Some(action), |button| {
+                                                button.bg(theme::rec()).text_color(gpui::white())
+                                            })
+                                            .on_hover(cx.listener(
+                                                move |this, hovered: &bool, _, cx| {
+                                                    this.hover(label, *hovered, cx)
+                                                },
+                                            ))
+                                            .when(can_pause, |button| {
+                                                button.on_click(cx.listener(
+                                                    move |this, _, _, cx| this.confirm(action, cx),
+                                                ))
+                                            })
+                                    },
+                                ),
                             )
+                            .child({
+                                let label = if can_pause { t("Stop") } else { t("Cancel") };
+                                hud_button("rapidcap.hud-stop", label, Icon::Stop, true, true)
+                                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                        this.hover(label, *hovered, cx)
+                                    }))
+                                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+                            })
                             // Linear, because eased opacity reads as a flicker. The id
                             // carries `faded`: `with_animation` restarts when its id
                             // changes, and that restart is the only thing that runs the
@@ -559,9 +1300,20 @@ fn clock(seconds: u64) -> String {
     format!("{:02}:{:02}", seconds / 60, seconds % 60)
 }
 
+/// The capture kind inside a sentence: "Saving video…".
 fn kind_noun(kind: CaptureKind) -> &'static str {
     match kind {
-        CaptureKind::Video => "Video",
+        CaptureKind::Video => t("video"),
+        CaptureKind::Gif => "GIF",
+        CaptureKind::RegionScreenshot => t("region"),
+        CaptureKind::ActiveWindowScreenshot => t("window"),
+    }
+}
+
+/// The kind at the start of a sentence: "Video in 3".
+fn kind_title(kind: CaptureKind) -> &'static str {
+    match kind {
+        CaptureKind::Video => t("Video"),
         CaptureKind::Gif => "GIF",
         CaptureKind::RegionScreenshot => t("Region"),
         CaptureKind::ActiveWindowScreenshot => t("Window"),
@@ -577,42 +1329,50 @@ fn kind_noun(kind: CaptureKind) -> &'static str {
 /// instead.
 struct HudFace {
     status: String,
+    /// The status is the running clock: 12 semibold tabular, not 11 medium.
+    clock: bool,
     pause_label: &'static str,
     pause_icon: Icon,
     can_pause: bool,
     dot: gpui::Hsla,
 }
 
-/// While a capture runs the only fact worth width is the clock. The kind and the
-/// target are shown during the countdown, when there is still a decision to
-/// make, and collapse away once recording starts.
-fn hud_face(state: &CaptureState, target: &str, countdown_elapsed: u8, recorded: u64) -> HudFace {
-    let (status, pause_label, pause_icon, can_pause, dot) = match state {
+/// The Mac's strings: "Video in 3" during the countdown, the clock while it
+/// runs, "Saving video…" at the end.
+fn hud_face(state: &CaptureState, countdown_elapsed: u8, recorded: u64) -> HudFace {
+    let (status, clock_face, pause_label, pause_icon, can_pause, dot) = match state {
         CaptureState::Countdown(kind, seconds) => (
-            t("{kind} in {n} · {target}")
-                .replace("{kind}", kind_noun(*kind))
+            t("{kind} in {n}")
+                .replace("{kind}", kind_title(*kind))
                 .replace(
                     "{n}",
                     &seconds.saturating_sub(countdown_elapsed).to_string(),
-                )
-                .replace("{target}", target),
+                ),
+            false,
             t("Pause"),
             Icon::Pause,
             false,
             theme::text_muted(),
         ),
-        CaptureState::Recording(_) => {
-            (clock(recorded), t("Pause"), Icon::Pause, true, theme::rec())
-        }
+        CaptureState::Recording(_) => (
+            clock(recorded),
+            true,
+            t("Pause"),
+            Icon::Pause,
+            true,
+            theme::accent(),
+        ),
         CaptureState::Paused(_) => (
             clock(recorded),
+            true,
             t("Resume"),
             Icon::Play,
             true,
             theme::text_pill(),
         ),
         CaptureState::Finalizing(kind) => (
-            t("Finalizing {kind}…").replace("{kind}", kind_noun(*kind)),
+            t("Saving {kind}…").replace("{kind}", kind_noun(*kind)),
+            false,
             t("Pause"),
             Icon::Pause,
             false,
@@ -620,6 +1380,7 @@ fn hud_face(state: &CaptureState, target: &str, countdown_elapsed: u8, recorded:
         ),
         _ => (
             t("Closing…").into(),
+            false,
             t("Pause"),
             Icon::Pause,
             false,
@@ -628,6 +1389,7 @@ fn hud_face(state: &CaptureState, target: &str, countdown_elapsed: u8, recorded:
     };
     HudFace {
         status,
+        clock: clock_face,
         pause_label,
         pause_icon,
         can_pause,
@@ -635,25 +1397,27 @@ fn hud_face(state: &CaptureState, target: &str, countdown_elapsed: u8, recorded:
     }
 }
 
-/// Circular icon button, 28px inside a 36px pill. Text labels cost width the
+/// Circular icon button, 24px inside a 34px pill. Text labels cost width the
 /// HUD does not have — `aria_label` carries the name.
 fn hud_button(
     id: &'static str,
     label: &'static str,
     icon: Icon,
-    danger: bool,
+    primary: bool,
     enabled: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    let (rest_bg, hover_bg, colour) = if danger {
+    let (rest_bg, hover_bg, active_bg, colour) = if primary {
         (
-            theme::danger(),
-            theme::danger_hover(),
-            theme::text_primary(),
+            theme::accent(),
+            theme::accent().opacity(0.85),
+            theme::accent().opacity(0.7),
+            gpui::white(),
         )
     } else {
         (
             gpui::transparent_black(),
-            theme::bg_hover(),
+            theme::glass_hover(),
+            theme::glass_pressed(),
             theme::text_pill(),
         )
     };
@@ -662,7 +1426,7 @@ fn hud_button(
         .accessibility_id(id)
         .role(Role::Button)
         .aria_label(label)
-        .size(theme::u(28.0))
+        .size(theme::u(HUD_BUTTON))
         .flex()
         .flex_none()
         .items_center()
@@ -676,7 +1440,8 @@ fn hud_button(
         .when(enabled, |button| {
             button
                 .cursor_pointer()
-                .hover(move |style| style.bg(hover_bg).text_color(theme::text_primary()))
+                .hover(move |style| style.bg(hover_bg))
+                .active(move |style| style.bg(active_bg))
         })
         .when(!enabled, |button| button.opacity(HUD_DISABLED_OPACITY))
         // One size for every HUD button. The stop icon used to render two pixels
@@ -691,8 +1456,9 @@ pub fn open_recording_hud(
     target: CaptureTarget,
 ) -> anyhow::Result<WindowHandle<RecordingHud>> {
     let region = match &target {
-        CaptureTarget::Region(region) | CaptureTarget::Window { region, .. } => region,
+        CaptureTarget::Region(region) | CaptureTarget::Window { region, .. } => region.clone(),
     };
+    let badge_controller = controller.clone();
     // Every number below is a device pixel, because the region is. GPUI's
     // display bounds are logical, and mixing the two put the bar above a region
     // that had room under it and left it off centre by half the difference
@@ -700,7 +1466,7 @@ pub fn open_recording_hud(
     // The region's display, not the cursor's. Once a selection can be dragged
     // across a seam the two are different displays, and the bar has to be
     // measured and clamped against the one it is going to sit on.
-    let (display_id, monitor) = monitor_containing(region)?;
+    let (display_id, monitor) = monitor_containing(&region)?;
     let scale = cx
         .find_display(display_id)
         .or_else(|| cx.primary_display())
@@ -709,8 +1475,10 @@ pub fn open_recording_hud(
         });
     let width = theme::scaled(HUD_WINDOW_W) * scale;
     let height = theme::scaled(HUD_WINDOW_H) * scale;
-    let gap = theme::scaled(theme::GAP) * scale;
-    let (x, y) = hud_origin(region, &monitor, width, height, gap);
+    // The Mac's 10 between region and pill, less the letterbox margin the
+    // pill already sits inside.
+    let gap = theme::scaled(HUD_GAP - HUD_WINDOW_PAD) * scale;
+    let (x, y) = hud_origin(&region, &monitor, width, height, gap);
     let handle = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -732,7 +1500,7 @@ pub fn open_recording_hud(
             app_id: Some("com.inspire.rapidcap.recording-hud".into()),
             ..Default::default()
         },
-        |_window, cx| cx.new(|cx| RecordingHud::new(cx, controller, target)),
+        |_window, cx| cx.new(|cx| RecordingHud::new(cx, controller)),
     )?;
     // `hud_origin` works in device pixels because the region does; GPUI's
     // window bounds are logical, so on a scaled display the bar landed short of
@@ -758,12 +1526,162 @@ pub fn open_recording_hud(
         #[cfg(target_os = "macos")]
         crate::platform::blur_behind(
             hwnd,
-            theme::scaled(theme::HUD_W),
+            theme::scaled(HUD_PILL_W),
             theme::scaled(theme::HUD_H),
             theme::scaled(theme::pill_radius(theme::HUD_H)),
         );
     }
+    if matches!(
+        badge_controller.read(cx).state(),
+        CaptureState::Countdown(..)
+    ) {
+        // Not fatal: the HUD still counts down in words without it.
+        let _ = open_countdown_badge(cx, badge_controller, &region, scale);
+    }
     Ok(handle)
+}
+
+/// The Mac's countdown badge: a 92 glass circle centred in the region, the
+/// number inside it, an accent ring pulsing out from 1 to 1.25.
+pub struct CountdownBadge {
+    controller: Entity<AppController>,
+    since: std::time::Instant,
+    _subscription: Subscription,
+}
+
+const BADGE: f32 = 92.0;
+/// Room for the ring at its widest, 1.25 × the badge.
+const BADGE_WINDOW: f32 = 116.0;
+
+impl Render for CountdownBadge {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let CaptureState::Countdown(_, seconds) = *self.controller.read(cx).state() else {
+            // The countdown is over or cancelled: nothing left to show.
+            window.remove_window();
+            return div().into_any_element();
+        };
+        let left = seconds.saturating_sub(self.since.elapsed().as_secs() as u8);
+        theme::ui_text(div())
+            .size_full()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .absolute()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .rounded(theme::u(theme::RADIUS_PILL))
+                            .border_2()
+                            .border_color(theme::accent().opacity(0.6))
+                            .with_animation(
+                                "countdown-ring",
+                                Animation::new(std::time::Duration::from_secs(1)).repeat(),
+                                |ring, delta| {
+                                    ring.size(theme::u(BADGE * (1.0 + 0.25 * delta)))
+                                        .opacity(1.0 - delta)
+                                },
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("countdown-badge")
+                    .accessibility_id("rapidcap.countdown-badge")
+                    .role(Role::Button)
+                    .aria_label(t("Cancel countdown"))
+                    .cursor_pointer()
+                    // A click on the number is the quickest way out of a
+                    // countdown the user did not mean to start.
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let _ = this.controller.update(cx, |controller, cx| {
+                            controller.dispatch(CaptureCommand::Stop, cx)
+                        });
+                    }))
+                    .size(theme::u(BADGE))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(theme::u(theme::RADIUS_PILL))
+                    .border_1()
+                    .border_color(theme::glass_edge())
+                    .bg(theme::hud_glass())
+                    .text_color(theme::text_primary())
+                    .text_size(theme::u(44.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .font_features(theme::tabular())
+                    .child(left.to_string()),
+            )
+            .into_any_element()
+    }
+}
+
+fn open_countdown_badge(
+    cx: &mut App,
+    controller: Entity<AppController>,
+    region: &PhysicalRegion,
+    scale: f32,
+) -> anyhow::Result<()> {
+    let side = theme::scaled(BADGE_WINDOW) * scale;
+    let x = region.x as f32 + (region.width as f32 - side) / 2.0;
+    let y = region.y as f32 + (region.height as f32 - side) / 2.0;
+    let handle = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(x / scale), px(y / scale)),
+                size: size(theme::u(BADGE_WINDOW), theme::u(BADGE_WINDOW)),
+            })),
+            titlebar: None,
+            focus: false,
+            show: true,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            window_background: WindowBackgroundAppearance::Transparent,
+            app_id: Some("com.inspire.rapidcap.countdown".into()),
+            ..Default::default()
+        },
+        |_window, cx| {
+            cx.new(|cx| {
+                let subscription = cx.observe(&controller, |_, _, cx| cx.notify());
+                // One repaint per second for the number; the ring animates itself.
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(250))
+                            .await;
+                        if this.update(cx, |_, cx| cx.notify()).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                CountdownBadge {
+                    controller,
+                    since: std::time::Instant::now(),
+                    _subscription: subscription,
+                }
+            })
+        },
+    )?;
+    if let Some(hwnd) = handle.update(cx, |_view, window, _cx| panel_hwnd(window))? {
+        place_window(
+            hwnd,
+            x.round() as i32,
+            y.round() as i32,
+            side.round() as i32,
+            side.round() as i32,
+        );
+        // Over the region being recorded, so it must stay out of the file.
+        exclude_from_capture(hwnd);
+    }
+    Ok(())
 }
 
 /// A GPUI window's real `HWND`.
@@ -776,8 +1694,11 @@ fn panel_hwnd(window: &Window) -> Option<isize> {
 }
 
 /// The transparent letterbox the HUD pill floats in.
-const HUD_WINDOW_W: f32 = 360.0;
-const HUD_WINDOW_H: f32 = 44.0;
+const HUD_WINDOW_PAD: f32 = 8.0;
+const HUD_WINDOW_W: f32 = HUD_PILL_W + HUD_WINDOW_PAD * 2.0;
+const HUD_WINDOW_H: f32 = theme::HUD_H + HUD_WINDOW_PAD * 2.0;
+/// Region bottom to pill top, as on the Mac.
+const HUD_GAP: f32 = 10.0;
 
 /// Below the region and centred on it — controls belong under the thing they
 /// control. Falls back above when the region is near the screen bottom, and
@@ -846,12 +1767,12 @@ fn selected_target(
 
 /// Has the pointer travelled far enough for this press to mean a region?
 ///
-/// Six physical pixels of slack, so the hand shake in a click does not turn a
+/// Four physical pixels of slack, so the hand shake in a click does not turn a
 /// window pick into a one-pixel region. A window screenshot never reads a drag
 /// at all - its target is always the window under the pointer.
 fn is_region_drag(kind: CaptureKind, start: (i32, i32), end: (i32, i32)) -> bool {
     kind != CaptureKind::ActiveWindowScreenshot
-        && (start.0.abs_diff(end.0) >= 6 || start.1.abs_diff(end.1) >= 6)
+        && (start.0.abs_diff(end.0) >= 4 || start.1.abs_diff(end.1) >= 4)
 }
 
 fn physical_point(point: Point<Pixels>, monitor: &PhysicalRegion, scale_factor: f32) -> (i32, i32) {
@@ -935,8 +1856,8 @@ mod tests {
         // user was aiming at became a 0 x 0 rect. Mouse-up then picked the
         // window anyway, so the overlay showed one thing and did another.
         assert!(!is_region_drag(CaptureKind::Video, (400, 300), (400, 300)));
-        assert!(!is_region_drag(CaptureKind::Video, (400, 300), (405, 304)));
-        assert!(is_region_drag(CaptureKind::Video, (400, 300), (406, 300)));
+        assert!(!is_region_drag(CaptureKind::Video, (400, 300), (403, 303)));
+        assert!(is_region_drag(CaptureKind::Video, (400, 300), (404, 300)));
         assert!(!is_region_drag(
             CaptureKind::ActiveWindowScreenshot,
             (400, 300),
@@ -1035,23 +1956,26 @@ mod tests {
     }
 
     #[test]
-    fn the_dot_is_red_only_while_something_is_being_recorded() {
+    fn the_dot_is_accent_only_while_something_is_being_recorded() {
         // The dot is the one thing on the bar that says whether frames are
         // being written, so the states around a recording have to be able to
         // tell themselves apart at a glance.
-        let face = |state| hud_face(&state, "800 × 600", 0, 27).dot;
+        let face = |state| hud_face(&state, 0, 27).dot;
         assert_eq!(
             face(CaptureState::Recording(CaptureKind::Video)),
-            theme::rec()
+            theme::accent()
         );
-        assert_ne!(face(CaptureState::Paused(CaptureKind::Video)), theme::rec());
+        assert_ne!(
+            face(CaptureState::Paused(CaptureKind::Video)),
+            theme::accent()
+        );
         assert_ne!(
             face(CaptureState::Countdown(CaptureKind::Video, 3)),
-            theme::rec()
+            theme::accent()
         );
         assert_ne!(
             face(CaptureState::Finalizing(CaptureKind::Video)),
-            theme::rec()
+            theme::accent()
         );
     }
 
@@ -1060,21 +1984,11 @@ mod tests {
         // The countdown is the last chance to cancel, so it spells out what is
         // about to be recorded. Once it is running the pill is a fixed width
         // and the clock is the only thing worth that width.
-        let counting = hud_face(
-            &CaptureState::Countdown(CaptureKind::Video, 3),
-            "800 × 600",
-            1,
-            0,
-        );
-        assert_eq!(counting.status, "Video in 2 · 800 × 600");
+        let counting = hud_face(&CaptureState::Countdown(CaptureKind::Video, 3), 1, 0);
+        assert_eq!(counting.status, "Video in 2");
         assert!(!counting.can_pause, "nothing to pause before it starts");
 
-        let running = hud_face(
-            &CaptureState::Recording(CaptureKind::Video),
-            "800 × 600",
-            0,
-            87,
-        );
+        let running = hud_face(&CaptureState::Recording(CaptureKind::Video), 0, 87);
         assert_eq!(running.status, "01:27");
         assert!(running.can_pause);
     }
@@ -1083,11 +1997,11 @@ mod tests {
     fn the_pause_button_offers_the_action_the_state_is_missing() {
         // Pressing pause has to leave a button that resumes, or a paused
         // recording is a stuck one.
-        let running = hud_face(&CaptureState::Recording(CaptureKind::Gif), "app", 0, 0);
+        let running = hud_face(&CaptureState::Recording(CaptureKind::Gif), 0, 0);
         assert_eq!(running.pause_label, "Pause");
         assert_eq!(running.pause_icon, Icon::Pause);
 
-        let paused = hud_face(&CaptureState::Paused(CaptureKind::Gif), "app", 0, 0);
+        let paused = hud_face(&CaptureState::Paused(CaptureKind::Gif), 0, 0);
         assert_eq!(paused.pause_label, "Resume");
         assert_eq!(paused.pause_icon, Icon::Play);
         assert!(paused.can_pause, "a paused recording must be resumable");

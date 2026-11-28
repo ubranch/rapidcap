@@ -2,6 +2,7 @@
 
 mod controller;
 mod controls;
+mod editor;
 mod gallery;
 mod i18n;
 mod icons;
@@ -9,10 +10,13 @@ mod menu;
 mod motion;
 mod overlay;
 mod platform;
+mod player;
 mod preview;
 mod settings_view;
 mod theme;
 mod thumbs;
+#[cfg(windows)]
+mod toast;
 mod tray;
 mod window;
 
@@ -22,14 +26,15 @@ use std::{
     path::Path,
     rc::Rc,
     sync::{Arc, Mutex, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui::{App, AppContext as _};
 use gpui_platform::application;
 use rapidcap_capture::{
     AppPaths, CaptureCommand, CaptureKind, CaptureState, CaptureTarget, RecordingSession,
-    SettingsStore, capture_and_save, write_clipboard, write_clipboard_file,
+    ScreenshotError, SettingsStore, add_clipboard_file, capture_screenshot, save_capture,
+    take_frozen_crop, write_clipboard, write_clipboard_file, write_clipboard_image,
 };
 
 #[cfg(target_os = "macos")]
@@ -80,6 +85,8 @@ enum RecordingControl {
     Stop,
     Pause,
     Resume,
+    /// Throw the take away: kill FFmpeg and delete every segment.
+    Discard,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -112,17 +119,50 @@ fn main() -> anyhow::Result<()> {
 
     let silent = std::env::args_os().any(|argument| argument == "--silent");
     application().with_assets(IconAssets).run(move |cx: &mut App| {
+        // Mac only, before any window: the first frame would lay out in the
+        // system face.
+        #[cfg(target_os = "macos")]
+        if let Err(error) = theme::load_fonts(cx) {
+            tracing::warn!(%error, "bundled Inter failed to load; falling back to the system UI font");
+        }
+        // After the fonts load, before any window: Windows 10 has no Segoe UI
+        // Variable, so this picks Segoe UI there.
+        theme::pick_ui_font(cx);
         let mut bindings = key_bindings();
         bindings.extend(overlay_key_bindings());
         bindings.extend(preview::key_bindings());
         cx.bind_keys(bindings);
         let controller = cx.new(|_| AppController::new(settings, paths));
         install_app_menu(cx, &controller);
+        editor::install(cx, &controller);
         let recording_stop = Arc::new(Mutex::new(None::<mpsc::Sender<RecordingControl>>));
         let recording_hud = Rc::new(RefCell::new(None));
         let main_window =
             open_main_window(cx, controller.clone(), !silent).expect("open RapidCap main window");
         let recording_window = main_window;
+        // RAPIDCAP_SCREEN=settings|gallery|preview:<file>|editor:<file> opens
+        // straight on that screen, so a screenshot of each one can be taken
+        // without clicking through the app.
+        let start = std::env::var("RAPIDCAP_SCREEN").unwrap_or_default();
+        let start_screen = match start.as_str() {
+            "settings" => Some(window::Screen::Settings),
+            "gallery" => Some(window::Screen::Gallery),
+            _ => None,
+        };
+        if let Some(screen) = start_screen {
+            let _ = main_window.update(cx, |view, window, cx| view.show(screen, window, cx));
+        }
+        if let Some(file) = start.strip_prefix("preview:") {
+            let thumb_dir = controller.read(cx).paths().thumb_dir.clone();
+            if let Err(error) = preview::open_preview(cx, Path::new(file), &thumb_dir) {
+                tracing::error!(%error, "RAPIDCAP_SCREEN preview");
+            }
+        }
+        if let Some(file) = start.strip_prefix("editor:")
+            && let Err(error) = editor::open_editor(Path::new(file), cx)
+        {
+            tracing::error!(%error, "RAPIDCAP_SCREEN editor");
+        }
         cx.subscribe(&controller, {
             let recording_stop = recording_stop.clone();
             let recording_hud = recording_hud.clone();
@@ -187,6 +227,60 @@ fn main() -> anyhow::Result<()> {
                         window.activate_window();
                     });
                 }
+                CaptureCommand::CaptureDisplay | CaptureCommand::CaptureWindowUnderPointer
+                    if matches!(controller.read(cx).state(), CaptureState::Selecting(_)) =>
+                {
+                    match platform::pointer_target(*command) {
+                        Ok(target) => {
+                            // Both read monitor pixels, so a panel, Preview or
+                            // Editor over the target would land in the shot:
+                            // grab now, with every RapidCap window hidden, and
+                            // the capture crops this grab.
+                            #[cfg(windows)]
+                            {
+                                let (CaptureTarget::Region(region)
+                                | CaptureTarget::Window { region, .. }) = &target;
+                                let hidden = overlay::hide_for_freeze(cx);
+                                match rapidcap_capture::freeze_screen(region) {
+                                    Ok(screen) => rapidcap_capture::hold_frozen(Arc::new(screen)),
+                                    Err(error) => tracing::warn!(%error, "grab under pointer"),
+                                }
+                                overlay::reminimize(&hidden);
+                            }
+                            // Both grab monitor pixels, not the window, so a
+                            // panel over the target would land in the shot.
+                            hide_main_window();
+                            controller.update(cx, |controller, cx| {
+                                controller.set_target(target, cx)
+                            });
+                        }
+                        Err(error) => {
+                            tracing::error!(%error, ?command, "find capture under pointer");
+                            let _ = controller.update(cx, |controller, cx| {
+                                controller.dispatch(CaptureCommand::Cancel, cx)
+                            });
+                        }
+                    }
+                }
+                // The controller re-emits the target right after this, and the
+                // countdown and the new session start from that, so all that is
+                // left here is to throw the running take away.
+                CaptureCommand::Restart => {
+                    if let Some(sender) = recording_stop.lock().unwrap().take() {
+                        let _ = sender.send(RecordingControl::Discard);
+                    }
+                }
+                CaptureCommand::Discard => {
+                    if let Some(sender) = recording_stop.lock().unwrap().take() {
+                        let _ = sender.send(RecordingControl::Discard);
+                    }
+                    hide_recording_frame();
+                    close_recording_hud(&mut recording_hud.borrow_mut(), cx);
+                    show_main_window();
+                    let _ = main_window.update(cx, |_view, window, _cx| {
+                        window.activate_window();
+                    });
+                }
                 _ => {}
             }
         })
@@ -201,23 +295,73 @@ fn main() -> anyhow::Result<()> {
             });
             let target = target.clone();
             match state {
-                CaptureState::Selecting(
+                CaptureState::Finalizing(
                     CaptureKind::RegionScreenshot | CaptureKind::ActiveWindowScreenshot,
                 ) => {
+                    let mouse_up = Instant::now();
                     let task = cx.background_executor().spawn(async move {
-                        std::thread::sleep(Duration::from_millis(40));
-                        let saved = capture_and_save(&target, &settings, &paths)?;
+                        let copies = settings.screenshot.copies();
+                        // The frozen frame was grabbed before the overlay
+                        // opened, so there is nothing to wait for. The live
+                        // fallback waits 40 ms (over two 60 Hz frames) so DWM
+                        // presents the desktop without the overlay.
+                        let frozen_frame = take_frozen_crop(&target);
+                        let frozen = frozen_frame.is_some();
+                        let frame = match frozen_frame {
+                            Some(frame) => frame,
+                            None => {
+                                std::thread::sleep(Duration::from_millis(40));
+                                capture_screenshot(&target).map_err(ScreenshotError::from)?
+                            }
+                        };
+                        // Pixels go on the clipboard first, the file after:
+                        // a failed save still leaves the shot pasteable.
+                        // Clipboard sequence of the early image-only write.
+                        let mut sequence = None;
+                        let mut clipboard_ms = None;
+                        if copies {
+                            match write_clipboard_image(&frame.rgba, frame.width, frame.height) {
+                                Ok(number) => sequence = Some(number),
+                                Err(error) => tracing::warn!(%error, "early clipboard image write failed"),
+                            }
+                            clipboard_ms = Some(mouse_up.elapsed().as_millis());
+                        }
+                        let saved = save_capture(frame, &target, &settings, &paths)?;
+                        let saved_ms = mouse_up.elapsed().as_millis();
                         // Off means the file is the whole result, and the
                         // well reads "Saved" rather than "Copied" - which is
                         // what a `false` here already produces.
-                        let copied = settings.screenshot.copy_to_clipboard
-                            && match write_clipboard(&saved) {
-                                Ok(()) => true,
-                                Err(error) => {
-                                    tracing::warn!(%error, path = %saved.path.display(), "clipboard write failed after screenshot save");
-                                    false
-                                }
+                        let copied = copies
+                            && match sequence {
+                                // The pixels are already on the clipboard; a
+                                // failed file add loses only the file formats.
+                                Some(token) => match add_clipboard_file(&saved, token) {
+                                    Ok(_) => true,
+                                    // Windows already holds the pixels from the
+                                    // early write; macOS made no early write,
+                                    // so this failure is the whole copy.
+                                    Err(error) => {
+                                        tracing::warn!(%error, path = %saved.path.display(), "clipboard file add failed after screenshot save");
+                                        cfg!(windows)
+                                    }
+                                },
+                                None => match write_clipboard(&saved) {
+                                    Ok(()) => true,
+                                    Err(error) => {
+                                        tracing::warn!(%error, path = %saved.path.display(), "clipboard write failed after screenshot save");
+                                        false
+                                    }
+                                },
                             };
+                        if clipboard_ms.is_none() && copied {
+                            clipboard_ms = Some(mouse_up.elapsed().as_millis());
+                        }
+                        tracing::info!(
+                            frozen,
+                            mouse_up_to_clipboard_ms = ?clipboard_ms,
+                            mouse_up_to_saved_ms = saved_ms,
+                            "screenshot timings"
+                        );
                         Ok((saved, copied))
                     });
                     cx.spawn(async move |cx| {
@@ -287,6 +431,15 @@ fn main() -> anyhow::Result<()> {
                                 Ok(RecordingControl::Pause) => session.pause()?,
                                 Ok(RecordingControl::Resume) => session.resume()?,
                                 Ok(RecordingControl::Stop) | Err(_) => break session.stop().map(Some),
+                                // Nothing here is worth failing over: the take
+                                // is unwanted, and a restart's new session may
+                                // already own the HUD this result would close.
+                                Ok(RecordingControl::Discard) => {
+                                    if let Err(error) = session.cancel() {
+                                        tracing::warn!(%error, "discard recording");
+                                    }
+                                    break Ok(None);
+                                }
                             }
                         }
                     });
@@ -313,9 +466,14 @@ fn main() -> anyhow::Result<()> {
                                 return;
                             }
                         }
-                        let result = task.await.and_then(|path| {
-                            path.ok_or_else(|| unreachable!("started recording cannot be cancelled"))
-                        });
+                        // `None` is a discarded take. Delete has already closed
+                        // the HUD and Restart has opened the next one, so there
+                        // is nothing left for this task to touch.
+                        let result = match task.await {
+                            Ok(Some(path)) => Ok(path),
+                            Ok(None) => return,
+                            Err(error) => Err(error),
+                        };
                         // A finished recording belongs on the clipboard for the
                         // same reason a screenshot does: the next thing you do
                         // with it is paste it somewhere.
@@ -347,6 +505,10 @@ fn main() -> anyhow::Result<()> {
             }
         })
         .detach();
+        // Saved rebinds go into the table before the runtime registers it.
+        platform::apply_saved_shortcuts(&controller.read(cx).settings().shortcuts);
+        #[cfg(windows)]
+        toast::install(cx, controller.clone());
         let runtime = match PlatformRuntime::start() {
             Ok(runtime) => runtime,
             Err(error) => {
@@ -361,7 +523,8 @@ fn main() -> anyhow::Result<()> {
         // settings screen's hotkey list are the only places the user can find
         // out - and both read it off the controller, which is why it is handed
         // over rather than kept here.
-        let unavailable = runtime.unavailable_hotkeys().to_vec();
+        let unavailable = runtime.unavailable_hotkeys();
+        runtime.set_capture_root(controller.read(cx).paths().capture_root.clone());
         cx.set_global(runtime);
         if !unavailable.is_empty() {
             controller.update(cx, |controller, cx| {
@@ -370,10 +533,17 @@ fn main() -> anyhow::Result<()> {
         }
         // The tray is the only RapidCap surface on screen while the panel is
         // minimised and the HUD sits over some other part of the display, so it
-        // has to carry the capture state rather than stay a static badge.
+        // has to carry the capture state rather than stay a static badge. The
+        // same push holds pause/restart/stop chords only while recording.
         cx.observe(&controller, |controller, cx| {
             let state = controller.read(cx).state().clone();
-            cx.global::<PlatformRuntime>().show_capture_state(&state);
+            let runtime = cx.global::<PlatformRuntime>();
+            if runtime.show_capture_state(&state) {
+                let unavailable = runtime.unavailable_hotkeys();
+                controller.update(cx, |controller, cx| {
+                    controller.set_unavailable_hotkeys(unavailable, cx)
+                });
+            }
         })
         .detach();
         cx.spawn(async move |cx| {
@@ -395,6 +565,20 @@ fn main() -> anyhow::Result<()> {
                         });
                         cx.update(|cx| cx.activate(true));
                     }
+                    PlatformEvent::Gallery | PlatformEvent::Settings => {
+                        // Same way back as Show, then straight to the screen the
+                        // item names, like the Mac status menu.
+                        let screen = match event {
+                            PlatformEvent::Gallery => window::Screen::Gallery,
+                            _ => window::Screen::Settings,
+                        };
+                        show_main_window();
+                        let _ = main_window.update(cx, |view, window, cx| {
+                            view.show(screen, window, cx);
+                            window.activate_window();
+                        });
+                        cx.update(|cx| cx.activate(true));
+                    }
                     PlatformEvent::OpenOutput => {
                         let output = controller
                             .read_with(cx, |controller, _| controller.paths().capture_root.clone());
@@ -412,6 +596,19 @@ fn main() -> anyhow::Result<()> {
                         if !blocked {
                             cx.update(|cx| cx.quit());
                         }
+                    }
+                    PlatformEvent::OpenRecent(index) => {
+                        let Some(path) = platform::recent_capture(index) else {
+                            continue;
+                        };
+                        let thumb_dir = controller
+                            .read_with(cx, |controller, _| controller.paths().thumb_dir.clone());
+                        cx.update(|cx| {
+                            if let Err(error) = preview::open_preview(cx, &path, &thumb_dir) {
+                                tracing::error!(%error, "open recent capture");
+                                let _ = open_path(&path);
+                            }
+                        });
                     }
                 }
             }

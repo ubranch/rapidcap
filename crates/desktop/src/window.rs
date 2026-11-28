@@ -2,7 +2,7 @@ use gpui::{
     Anchor, Animation, AnimationExt, App, Bounds, Context, DispatchPhase, Entity, FocusHandle,
     FontWeight, KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent, Render, Role, SharedString,
     Subscription, Toggled, Window, WindowBounds, WindowHandle, WindowOptions, actions, anchored,
-    canvas, deferred, div, prelude::*, px, size,
+    canvas, deferred, div, prelude::*, px, size, svg,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::{Path, PathBuf};
@@ -14,6 +14,7 @@ use rapidcap_capture::{
 };
 
 use crate::controller::AppController;
+use crate::controls;
 use crate::gallery::GalleryView;
 use crate::i18n::t;
 use crate::icons::Icon;
@@ -58,7 +59,7 @@ pub const CONTROL_IDS: [&str; 6] = [
     "capture-window",
     "record-video",
     "record-gif",
-    "open-gallery",
+    "open-output",
     "toggle-audio",
 ];
 
@@ -176,12 +177,6 @@ const AUDIO_MIC_OFF: &str = "audio-mic-off";
 /// which is exactly the string the recorder hands to FFmpeg.
 const AUDIO_MIC: &str = "audio-mic:";
 
-/// The gear in the header. Smaller than a chip and round, so it reads as an
-/// affordance on the brand row rather than as a fourth control in a row of
-/// three.
-const SETTINGS_BTN: f32 = 28.0;
-const SETTINGS_GLYPH: f32 = 15.0;
-
 /// How long the saved chip sits in the footer before the folder chip returns.
 ///
 /// Long enough to read a filename and reach for it, short enough that it is
@@ -257,13 +252,21 @@ pub struct MainWindow {
     /// open with nothing highlighted, which is what a click rather than an
     /// arrow key opens it as.
     audio_menu: Option<Option<usize>>,
+    /// Where the press that shut the audio menu from outside landed. The
+    /// outside-press handler runs before the chip's click, so a press on the
+    /// chip would shut the menu and the click would open it again.
+    audio_menu_dismissed_at: Option<gpui::Point<gpui::Pixels>>,
     /// What the last enumeration found, and when. `None` is "not asked yet",
     /// which is every moment before the menu is first opened: enumerating runs
     /// FFmpeg, and a panel that does that at startup pays for a menu most
     /// sessions never open.
     microphones: Option<Result<Vec<String>, String>>,
+    /// The capture drive is under 2 GB free. Read when the panel is shown,
+    /// never per frame: it is a disk query.
+    low_disk: bool,
     _controller_subscription: Subscription,
     _event_subscription: Subscription,
+    _activation_subscription: Subscription,
 }
 
 impl MainWindow {
@@ -324,6 +327,13 @@ impl MainWindow {
             })
             .detach();
         });
+        // Brought back from the tray is the panel being shown again.
+        let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() && this.screen == Screen::Panel {
+                this.refresh_low_disk(cx);
+            }
+        });
+        let low_disk = low_disk(&controller.read(cx).paths().capture_root);
         Self {
             screen: Screen::Panel,
             settings: cx.new({
@@ -339,9 +349,20 @@ impl MainWindow {
             drag_grab: None,
             saved: None,
             audio_menu: None,
+            audio_menu_dismissed_at: None,
             microphones: None,
+            low_disk,
             _controller_subscription: controller_subscription,
             _event_subscription: event_subscription,
+            _activation_subscription: activation_subscription,
+        }
+    }
+
+    fn refresh_low_disk(&mut self, cx: &mut Context<Self>) {
+        let low = low_disk(&self.controller.read(cx).paths().capture_root);
+        if low != self.low_disk {
+            self.low_disk = low;
+            cx.notify();
         }
     }
 
@@ -486,29 +507,40 @@ impl MainWindow {
     ///
     /// Focus has to move with the body: leaving it on the panel's root means
     /// the first Tab in settings lands on a control that is no longer drawn.
-    fn show(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
         if self.screen == screen {
             return;
         }
         self.screen = screen;
-        let height = theme::scaled(match screen {
-            Screen::Panel => theme::PANEL_H,
-            Screen::Settings => theme::SETTINGS_H,
-            Screen::Gallery => theme::GALLERY_H,
-        });
+        // Each screen has its own width as well as height, so Settings and
+        // the gallery do not clip at the panel's 372. The platform call keeps
+        // the top-left corner anchored and clamps to the work area.
+        let (width, height) = match screen {
+            Screen::Panel => (theme::PANEL_W, theme::PANEL_H),
+            Screen::Settings => (theme::SETTINGS_W, theme::SETTINGS_H),
+            Screen::Gallery => (theme::GALLERY_W, theme::GALLERY_H),
+        };
+        let (width, height) = (theme::scaled(width), theme::scaled(height));
         // On the next turn of the run loop, not here. This runs inside a GPUI
         // update, and on macOS `setFrame:` calls straight back into GPUI's
         // resize handler, which cannot borrow the app while this holds it: the
         // drawable grew but the layout kept the old viewport, so the gallery
         // drew into its top 288pt and left the rest of the window black.
         cx.foreground_executor()
-            .spawn(async move { resize_main_window(height) })
+            .spawn(async move { resize_main_window(width, height) })
             .detach();
         // On the way in, every time. The folder is shared with Explorer, the
         // shell and whatever else the user drags into it, so a listing from the
         // last visit is a guess about a folder this app does not own.
         if screen == Screen::Gallery {
             self.gallery.update(cx, |gallery, cx| gallery.reload(cx));
+        }
+        if screen == Screen::Panel {
+            self.refresh_low_disk(cx);
+        }
+        if screen != Screen::Settings {
+            self.settings
+                .update(cx, |settings, cx| settings.stop_recording(cx));
         }
         let handle = match screen {
             Screen::Panel => self.focus_handle.clone(),
@@ -685,9 +717,9 @@ impl Render for MainWindow {
             .audio_menu
             .map(|highlighted| (highlighted, self.audio_entries(cx)));
         let output = controller.paths().capture_root.display().to_string();
-        let folder_label = folder_label(&output);
         let error = controller.error().cloned();
         let saved = self.saved.clone();
+        let low_disk = self.low_disk;
 
         // Idle is what the controller returns to the moment a capture lands, so
         // the well would read "Ready" over the top of the chip that just
@@ -708,7 +740,7 @@ impl Render for MainWindow {
         // is already saying it.
         let selecting = matches!(&state, CaptureState::Selecting(_));
 
-        div()
+        theme::ui_text(div())
             .id("rapidcap-root")
             .accessibility_id("rapidcap.application")
             .role(Role::Application)
@@ -731,30 +763,39 @@ impl Render for MainWindow {
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme::bg_body())
-            .text_color(theme::text_label())
+            .bg(theme::bg_body_glass())
+            .text_color(theme::text_primary())
             .child(self.titlebar(cx))
             .children((self.screen == Screen::Settings).then(|| {
                 // `min_h_0` or the scroll never engages: a flex child defaults
                 // to its content's height, so the column would grow past the
-                // window instead of scrolling inside it.
-                div().flex_1().min_h_0().child(self.settings.clone())
+                // window instead of scrolling inside it. `overflow_hidden`
+                // clips scrolled rows at the bar's bottom edge instead of
+                // letting them slide under it.
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(self.settings.clone())
             }))
-            .children(
-                (self.screen == Screen::Gallery)
-                    .then(|| div().flex_1().min_h_0().child(self.gallery.clone())),
-            )
+            .children((self.screen == Screen::Gallery).then(|| {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(self.gallery.clone())
+            }))
             .children((self.screen == Screen::Panel).then(|| {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(theme::u(theme::GAP))
-                    .p(theme::u(theme::PAD))
+                    .gap(theme::u(theme::SPACE_8))
+                    .p(theme::u(theme::SPACE_12))
                     .child(self.header_row(video_fps, gif_fps, countdown, cx))
                     .child(
                         div()
                             .flex()
-                            .gap(theme::u(theme::GAP))
+                            .gap(theme::u(theme::GAP_PANEL))
                             .child(
                                 mode_card(
                                     CONTROL_IDS[0],
@@ -800,7 +841,7 @@ impl Render for MainWindow {
                     .child(
                         div()
                             .flex()
-                            .gap(theme::u(theme::GAP))
+                            .gap(theme::u(theme::GAP_PANEL))
                             .child(
                                 mode_card(
                                     CONTROL_IDS[2],
@@ -849,7 +890,7 @@ impl Render for MainWindow {
                         None => div()
                             .flex()
                             .items_center()
-                            .gap(theme::u(6.0))
+                            .gap(theme::u(theme::GAP_CHIP))
                             .h(theme::u(theme::CHIP_H))
                             .children((!selecting).then(|| {
                                 let sources = audio_sources(audio, microphone.as_deref());
@@ -914,11 +955,18 @@ impl Render for MainWindow {
                                                 this.audio_confirm(cx)
                                             },
                                         ))
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
+                                        .on_click(cx.listener(
+                                            |this, event: &gpui::ClickEvent, _, cx| {
+                                                let dismissed =
+                                                    this.audio_menu_dismissed_at.take();
+                                                if let gpui::ClickEvent::Mouse(click) = event
+                                                    && dismissed == Some(click.down.position)
+                                                {
+                                                    return;
+                                                }
                                                 this.toggle_audio_menu(cx)
-                                            }),
-                                        ),
+                                            },
+                                        )),
                                     )
                                     .children(audio_menu.map(|(highlighted, entries)| {
                                         deferred(
@@ -941,8 +989,10 @@ impl Render for MainWindow {
                                                     // half of a menu Escape
                                                     // does not cover.
                                                     .on_mouse_down_out(cx.listener(
-                                                        |this, _, _, cx| {
+                                                        |this, event: &gpui::MouseDownEvent, _, cx| {
                                                             this.audio_menu = None;
+                                                            this.audio_menu_dismissed_at =
+                                                                Some(event.position);
                                                             cx.notify();
                                                         },
                                                     ))
@@ -983,7 +1033,8 @@ impl Render for MainWindow {
                                             .replace("{path}", &saved.path.display().to_string()),
                                         None,
                                     )
-                                    .border_color(theme::accent())
+                                    // Prominent, as the Mac chip is right after a save.
+                                    .bg(theme::glass_tint(22.0))
                                     .on_click(cx.listener(|this, _, _, cx| this.open_saved(cx)))
                                     .with_animation(
                                         ("saved-chip", saved.expiring as usize),
@@ -1002,21 +1053,21 @@ impl Render for MainWindow {
                                     .into_any_element(),
                                     None => chip(
                                         CONTROL_IDS[4],
-                                        "rapidcap.open-gallery",
-                                        "RapidCapGallery",
-                                        Icon::Gallery,
-                                        folder_label,
-                                        t("Recent captures in {folder}")
-                                            .replace("{folder}", &output),
+                                        "rapidcap.open-output",
+                                        "RapidCapOutput",
+                                        Icon::Folder,
+                                        t("Captures").to_string(),
+                                        t("Open {folder}").replace("{folder}", &output),
                                         None,
                                     )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_gallery(&GalleryAction, window, cx)
-                                    }))
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_output(cx)))
                                     .into_any_element(),
                                 }
                             }))
                             .child(div().flex_1())
+                            .when(low_disk, |row| {
+                                row.child(crate::gallery::low_disk_chip().self_center())
+                            })
                             .child(status_well(status, dot, pulsing))
                             .into_any_element(),
                     })
@@ -1025,43 +1076,6 @@ impl Render for MainWindow {
 }
 
 impl MainWindow {
-    /// The way in to settings.
-    ///
-    /// In the header rather than the titlebar, which is what the design system
-    /// asks for - the bar carries the window's own controls and nothing of the
-    /// app's. It sits in the 60px between the frame rate badge and the
-    /// countdown track, which is the only gap in the panel that was not already
-    /// spoken for.
-    ///
-    /// Icon-only, and the only control on the panel that is. A gear is the one
-    /// glyph in this product that needs no caption, and it carries an
-    /// `aria_label` for the case where that is not true. No hover tooltip
-    /// either, though [`ErrorDetail`] would serve as one: a gear that has to
-    /// explain itself is the wrong gear, and the label is already there for the
-    /// screen reader that does need the words.
-    fn settings_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("open-settings")
-            .accessibility_id("rapidcap.open-settings")
-            .key_context("RapidCapSettings")
-            .focusable()
-            .tab_stop(true)
-            .role(Role::Button)
-            .aria_label(t("Settings"))
-            .aria_keyshortcuts("Enter Space")
-            .size(theme::u(SETTINGS_BTN))
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .rounded(theme::u(theme::RADIUS_PILL))
-            .cursor_pointer()
-            .hover(|style| style.bg(theme::bg_hover()))
-            .focus_visible(|style| style.border_color(theme::accent()))
-            .child(Icon::Settings.element(theme::u(SETTINGS_GLYPH), theme::text_muted()))
-            .on_click(cx.listener(|this, _, window, cx| this.show(Screen::Settings, window, cx)))
-    }
-
     /// The header, wired: each countdown slot writes `countdown_seconds`.
     fn header_row(
         &self,
@@ -1084,10 +1098,11 @@ impl MainWindow {
             .aria_label(countdown_label(countdown))
             .aria_keyshortcuts("Left Right")
             .flex()
-            .gap(theme::u(2.0))
+            .flex_none()
+            .gap(theme::u(theme::SEG_PAD))
             .p(theme::u(theme::SEG_PAD))
             .rounded(theme::u(theme::RADIUS_PILL))
-            .bg(theme::bg_track());
+            .bg(theme::glass());
         for (index, choice) in AppController::COUNTDOWN_CHOICES.into_iter().enumerate() {
             track = track.child(countdown_slot(choice, index, choice == countdown).on_click(
                 cx.listener(move |this, _, _, cx| {
@@ -1096,7 +1111,7 @@ impl MainWindow {
                 }),
             ));
         }
-        header(video_fps, gif_fps, self.settings_button(cx), track)
+        header(video_fps, gif_fps, track)
     }
 
     /// Amber, not red: red already means a capture is running, and an error bar
@@ -1125,14 +1140,13 @@ impl MainWindow {
                 let detail = detail.clone();
                 move |_, cx| cx.new(|_| ErrorDetail(detail.clone())).into()
             })
-            .h(theme::u(theme::CHIP_H))
-            .pl(theme::u(12.0))
-            .pr(theme::u(6.0))
+            .min_h(theme::u(30.0))
+            .px(theme::u(10.0))
             .flex()
             .items_center()
-            .gap(theme::u(theme::GAP))
-            .rounded(theme::u(theme::RADIUS_PILL))
-            .border_2()
+            .gap(theme::u(theme::GAP_PANEL))
+            .rounded(theme::u(theme::RADIUS))
+            .border(theme::u(theme::BORDER))
             .border_color(theme::warn())
             .bg(theme::warn_fill())
             .child(
@@ -1146,7 +1160,7 @@ impl MainWindow {
                 div()
                     .flex_1()
                     .overflow_hidden()
-                    .text_size(theme::u(theme::TEXT_SMALL))
+                    .text_size(theme::u(theme::TEXT_SECONDARY))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::warn_text())
                     .child(summary),
@@ -1186,6 +1200,7 @@ impl MainWindow {
                     .text_color(theme::warn_text())
                     .cursor_pointer()
                     .hover(|style| style.bg(theme::warn_fill()))
+                    .active(|style| style.bg(theme::glass_pressed()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.controller
                             .update(cx, |controller, cx| controller.dismiss_error(cx));
@@ -1249,10 +1264,15 @@ impl MainWindow {
     fn titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = self.screen == Screen::Panel;
         div()
+            // Never squeezed by the body: a shrunk bar put the gallery and
+            // settings buttons against the top edge.
+            .flex_none()
             .h(theme::u(theme::TITLEBAR_H))
             .flex()
             .items_center()
-            .bg(theme::bg_titlebar())
+            // The panel's title row sits on the same glass as the body (Mac
+            // `RootView.titleRow`); the other screens keep their bar.
+            .when(!panel, |bar| bar.bg(theme::bg_titlebar()))
             // Leading, where the mark sits on the panel: the way back. On
             // macOS that corner belongs to the traffic lights, so the arrow
             // follows the same inset the mark does rather than a second rule.
@@ -1280,24 +1300,15 @@ impl MainWindow {
                         cx.listener(|this, _, _, _| this.drag_grab = window_drag_grab()),
                     )
                     .child(self.drag_listener(cx))
-                    .when(panel, |bar| {
-                        bar.pl(theme::u(theme::titlebar_leading())).child(
-                            Icon::Mark
-                                .element(theme::u(theme::TITLEBAR_GLYPH), theme::text_muted()),
-                        )
-                    })
+                    // The same title inset as every other window.
+                    .when(panel, |bar| bar.pl(theme::u(title_inset())))
                     // Air between the Back button's hover and the title.
                     .when(!panel, |bar| bar.pl(theme::u(theme::TITLEBAR_GAP)))
-                    .child(
-                        div()
-                            .text_size(theme::u(theme::TEXT_SMALL))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(match self.screen {
-                                Screen::Panel => "RapidCap",
-                                Screen::Settings => t("Settings"),
-                                Screen::Gallery => t("Recent captures"),
-                            }),
-                    ),
+                    .child(title_text(match self.screen {
+                        Screen::Panel => "RapidCap",
+                        Screen::Settings => t("Settings"),
+                        Screen::Gallery => t("Recent captures"),
+                    })),
             )
             // The one app action the bar carries, and only on the screen that
             // is a folder. The design system keeps app actions out of the
@@ -1315,6 +1326,38 @@ impl MainWindow {
                 // little apart from minimize on Windows.
                 .mr(theme::u(if cfg!(target_os = "macos") { 8.0 } else { 4.0 }))
                 .on_click(cx.listener(|this, _, _, cx| this.open_output(cx)))
+            }))
+            // Mac title row, panel only: gallery and settings as two round
+            // glass buttons, 10px in from the window controls.
+            .children(panel.then(|| {
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(theme::u(theme::TITLE_GAP))
+                    .mr(theme::u(theme::TITLE_PAD_R))
+                    .child(
+                        controls::icon_button(
+                            "open-gallery",
+                            Icon::Gallery,
+                            t("Recent captures"),
+                            cx.listener(|this, _, window, cx| {
+                                this.open_gallery(&GalleryAction, window, cx)
+                            }),
+                        )
+                        .accessibility_id("rapidcap.open-gallery"),
+                    )
+                    .child(
+                        controls::icon_button(
+                            "open-settings",
+                            Icon::Settings,
+                            t("Settings"),
+                            cx.listener(|this, _, window, cx| {
+                                this.show(Screen::Settings, window, cx)
+                            }),
+                        )
+                        .accessibility_id("rapidcap.open-settings"),
+                    )
             }))
             .children(self.window_controls(cx))
     }
@@ -1339,9 +1382,12 @@ impl MainWindow {
         Some(
             div()
                 .flex()
-                .items_center()
-                // The bar's own gap, which runs between these two as well.
-                .gap(theme::u(theme::TITLEBAR_GAP))
+                .flex_none()
+                // Full bar height and flush to the top and right edges, as
+                // Windows 11 caption buttons are: no gap between the two and
+                // no gap above them.
+                .h_full()
+                .items_stretch()
                 .child(
                     window_button(
                         "titlebar-minimize",
@@ -1368,62 +1414,26 @@ impl MainWindow {
     }
 }
 
-/// Brand row. Mark, wordmark and the frame rate badge on the left; the countdown
-/// segmented control on the right, its info dot overhanging the track.
-///
-/// One badge, both rates, video first — the order the cards sit in below it.
-/// The rates are fixed and the badge is the only place they are stated, so it
-/// carries both. Two separate badges do not fit: the gap between the badge and
-/// the countdown track measures 60px, and a second `15 FPS` badge needs 66px
-/// with its gap.
-fn header(
-    video_fps: u32,
-    gif_fps: u32,
-    settings: impl IntoElement,
-    countdown: impl IntoElement,
-) -> impl IntoElement {
+/// Header row, as Mac `PanelView.header`: "Countdown" label, the segmented
+/// track, then one fps capsule for both rates pushed to the trailing edge.
+/// No wordmark: the title row already says "RapidCap".
+fn header(video_fps: u32, gif_fps: u32, countdown: impl IntoElement) -> impl IntoElement {
     div()
+        .h(theme::u(theme::SEG_H + 2.0 * theme::SEG_PAD))
         .flex()
         .items_center()
-        .justify_between()
-        .mb(theme::u(theme::HEADER_MB))
+        .gap(theme::u(theme::GAP_PANEL))
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap(theme::u(10.0))
-                .child(
-                    div()
-                        .size(theme::u(theme::MARK))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(theme::u(10.0))
-                        .bg(theme::text_primary())
-                        .child(Icon::Mark.element(theme::u(theme::MARK_GLYPH), theme::bg_body())),
-                )
-                .child(
-                    div()
-                        .text_size(theme::u(theme::TEXT_WORDMARK))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme::text_primary())
-                        .child("RapidCap"),
-                )
-                .child(badge(format!("{video_fps} / {gif_fps} FPS")))
-                .child(settings),
+                .flex_none()
+                .text_size(theme::u(theme::TEXT_CAPTION))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text_secondary())
+                .child(t("Countdown")),
         )
-        .child(countdown_control(countdown))
-}
-
-/// Three slots: no delay, 3s, 5s. The active one is a 2px accent ring — no fill
-/// flood, no sliding pill.
-///
-/// The mockup hangs an `i` dot off the top-left corner. It is left out: it
-/// opened nothing and said nothing, and at panel scale it sat on the track's
-/// border and read as a rendering fault rather than as a hint.
-fn countdown_control(track: impl IntoElement) -> impl IntoElement {
-    div().flex_none().child(track)
+        .child(countdown)
+        .child(div().flex_1().min_w(theme::u(4.0)))
+        .child(badge(format!("{video_fps} fps · GIF {gif_fps}")))
 }
 
 /// Retry and Copy log on the error bar.
@@ -1443,11 +1453,12 @@ fn ghost_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::D
         .items_center()
         .rounded(theme::u(theme::RADIUS_PILL))
         .bg(theme::warn_ghost())
-        .text_size(theme::u(theme::TEXT_MICRO))
+        .text_size(theme::u(theme::TEXT_CAPTION))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme::warn_text())
         .cursor_pointer()
         .hover(|style| style.bg(theme::warn_ghost_hover()))
+        .active(|style| style.bg(theme::glass_pressed()))
         .child(label)
 }
 
@@ -1455,14 +1466,15 @@ fn ghost_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::D
 /// stop and hands the arrows down.
 fn countdown_slot(seconds: u8, index: usize, active: bool) -> gpui::Stateful<gpui::Div> {
     let colour = if active {
-        theme::text_primary()
+        gpui::white()
     } else {
-        theme::text_muted()
+        theme::text_secondary()
     };
     let id: &'static str = match seconds {
         0 => "countdown-off",
         3 => "countdown-3",
-        _ => "countdown-5",
+        5 => "countdown-5",
+        _ => "countdown-10",
     };
     let slot = div()
         .id(id)
@@ -1472,28 +1484,39 @@ fn countdown_slot(seconds: u8, index: usize, active: bool) -> gpui::Stateful<gpu
         .aria_selected(active)
         .aria_position_in_set(index + 1)
         .aria_size_of_set(AppController::COUNTDOWN_CHOICES.len())
-        .size(theme::u(theme::SEGMENT))
+        .h(theme::u(theme::SEG_H))
+        .px(theme::u(theme::SEG_PX))
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
         .rounded(theme::u(theme::RADIUS_PILL))
-        .border_2()
-        .border_color(if active {
-            theme::accent()
-        } else {
-            theme::border_card()
-        })
-        .text_size(theme::u(theme::TEXT_SMALL))
+        // Selected is a solid accent drop with white text, no ring (Mac
+        // `LiquidSegmented`).
+        .when(active, |slot| slot.bg(theme::accent()))
+        .text_size(theme::u(theme::TEXT_CAPTION))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(colour)
         .cursor_pointer()
-        .hover(|style| style.text_color(theme::text_label()));
+        .hover(move |style| {
+            if active {
+                style
+            } else {
+                style.text_color(theme::text_primary())
+            }
+        })
+        .active(move |style| {
+            if active {
+                style
+            } else {
+                style.bg(theme::glass_pressed())
+            }
+        });
 
     if seconds == 0 {
-        slot.child(Icon::Instant.element(theme::u(16.0), colour))
+        slot.child(t("Off"))
     } else {
-        slot.child(format!("{seconds}"))
+        slot.child(format!("{seconds}s"))
     }
 }
 
@@ -1530,18 +1553,17 @@ fn countdown_label(seconds: u8) -> String {
 
 fn badge(label: String) -> impl IntoElement {
     div()
-        .h(theme::u(theme::BADGE_H))
-        .px(theme::u(9.0))
+        .h(theme::u(theme::FPS_CHIP_H))
+        .px(theme::u(8.0))
         .flex()
         .flex_none()
         .items_center()
         .rounded(theme::u(theme::RADIUS_PILL))
-        .border_2()
-        .border_color(theme::border_card())
-        .bg(theme::bg_track())
-        .text_size(theme::u(theme::TEXT_MICRO))
+        .bg(theme::glass())
+        .text_size(theme::u(theme::TEXT_CAPTION))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(theme::text_badge())
+        .font_features(theme::tabular())
+        .text_color(theme::text_secondary())
         .child(label)
 }
 
@@ -1555,18 +1577,6 @@ fn badge(label: String) -> impl IntoElement {
 struct Shortcut {
     label: String,
     registered: bool,
-}
-
-impl Shortcut {
-    /// `Alt+E` when the chord is ours, `Alt+E · taken` when it is not.
-    /// Amber alone would not say what is wrong, and colour is not a word.
-    fn text(&self) -> String {
-        if self.registered {
-            self.label.clone()
-        } else {
-            t("{shortcut} · taken").replace("{shortcut}", &self.label)
-        }
-    }
 }
 
 /// A capture target button. `armed` marks the current selection, `recording`
@@ -1589,10 +1599,14 @@ fn mode_card(
     } else {
         "Enter Space".to_string()
     };
-    let content = if recording {
-        theme::rec()
+    // Mac `ModeCard`: the glyph turns accent on the lit card, the title
+    // stays primary; a live recording paints both red.
+    let (glyph, title) = if recording {
+        (theme::rec(), theme::rec())
+    } else if armed {
+        (theme::accent(), theme::text_primary())
     } else {
-        theme::text_label()
+        (theme::text_primary(), theme::text_primary())
     };
     div()
         .id(id)
@@ -1607,54 +1621,63 @@ fn mode_card(
         .relative()
         .overflow_hidden()
         .h(theme::u(theme::CARD_H))
-        // Icon on the left, name over shortcut on the right. Stacking all three
-        // down the middle of a 64px card left every row cramped and the card
-        // bottom-heavy; a row has width to spare and gives the name and its
-        // shortcut a shared left edge to read down.
+        // Mac VStack: glyph and shortcut badge across the top, the name pinned
+        // to the bottom-left corner.
         .flex()
-        .items_center()
-        .gap(theme::u(11.0))
-        .pl(theme::u(14.0))
-        .pr(theme::u(10.0))
+        .flex_col()
+        .justify_between()
+        .p(theme::u(theme::CARD_PAD))
         .rounded(theme::u(theme::RADIUS))
-        .border_2()
-        .border_color(if armed {
-            theme::accent()
-        } else {
-            theme::border_card()
-        })
+        .border(theme::u(theme::BORDER))
+        .border_color(theme::glass_edge())
         .bg(if armed {
-            theme::accent_fill()
+            theme::glass_tint(28.0)
         } else {
-            theme::bg_card()
+            theme::glass()
         })
-        .text_color(content)
+        .text_color(title)
         .cursor_pointer()
-        .hover(move |style| style.bg(theme::bg_hover()))
-        // Armed, this card is an accent fill inside an accent border, so it has
-        // nothing left to recolour: the ring goes outside, clear of the panel
-        // by 2px of the body it sits on.
-        .focus_visible(move |style| {
+        .hover(move |style| {
             if armed {
-                style.shadow(theme::focus_ring(theme::bg_body(), 2.0))
+                style
             } else {
-                style.border_color(theme::accent())
+                style.bg(theme::glass_hover())
             }
         })
-        .child(icon.element(theme::u(22.0), content))
+        .active(move |style| {
+            if armed {
+                style
+            } else {
+                style.bg(theme::glass_pressed())
+            }
+        })
+        .focus_visible(|style| style.border_color(theme::accent()))
         .child(
             div()
+                .h(theme::u(theme::CARD_ICON_BOX))
                 .flex()
-                .flex_col()
-                .items_start()
-                .gap(theme::u(3.0))
+                .items_center()
+                .justify_between()
+                .gap(theme::u(4.0))
                 .child(
                     div()
-                        .text_size(theme::u(theme::TEXT_BODY))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(label),
+                        .size(theme::u(theme::CARD_ICON_BOX))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .child(icon.element(theme::u(theme::CARD_ICON), glyph)),
                 )
                 .child(shortcut_pill(shortcut)),
+        )
+        .child(
+            div()
+                .min_w(theme::u(0.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(theme::u(theme::TEXT_HEADING))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(label),
         )
 }
 
@@ -1665,28 +1688,43 @@ fn mode_card(
 /// longer binding would have run straight through it.
 fn shortcut_pill(shortcut: Shortcut) -> gpui::Div {
     div()
-        .flex_none()
-        // Pulled left by its own padding so the shortcut text lines up with the
-        // name above it. Aligning the chip's box instead left the text inside it
-        // visibly indented.
-        .ml(theme::u(-5.0))
-        .px(theme::u(5.0))
-        .h(theme::u(15.0))
+        // Shrinks before the card does: a long custom chord ends in "…" here,
+        // and the card's aria-keyshortcuts still carries the whole chord.
+        .min_w(theme::u(0.0))
+        .max_w_full()
+        .overflow_hidden()
+        // Exact box: 17 tall, 6 each side. The line box is pinned to the full
+        // 17 so the 10px text's (17-10)/2 = 3.5 above and below is split by
+        // the font metrics, not by a 12px default line sitting 2.5px high.
+        // No border in either state, so a taken chord keeps the same box and
+        // only its colours change, plus a warning glyph before the chord.
+        .px(theme::u(6.0))
+        .h(theme::u(theme::BADGE_H))
         .flex()
         .items_center()
-        .rounded(theme::u(theme::pill_radius(15.0)))
-        .bg(theme::bg_pill_off())
-        .text_size(theme::u(theme::TEXT_MICRO))
+        .justify_center()
+        .rounded(theme::u(theme::pill_radius(theme::BADGE_H)))
+        .bg(theme::glass())
+        .text_size(theme::u(theme::TEXT_CAPTION))
+        .line_height(theme::u(theme::BADGE_H))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(theme::text_muted())
-        // Amber ring and amber text, the pair the settings mock draws for a
-        // clashing binding. Applied after the muted default so it wins.
+        .text_color(theme::text_secondary())
+        // A chord another app owns is the plain chord in amber behind a small
+        // warning glyph. Strike-through text read as a rendering glitch.
+        .gap(theme::u(3.0))
         .when(!shortcut.registered, |pill| {
-            pill.border_1()
-                .border_color(theme::warn())
+            pill.bg(theme::warn_ghost())
                 .text_color(theme::warn_text())
+                .child(Icon::Warning.element(theme::u(10.0), theme::warn()))
         })
-        .child(shortcut.text())
+        .child(
+            div()
+                .min_w(theme::u(0.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(shortcut.label),
+        )
 }
 
 /// A raised pill. Raised because it is pressable — see `status_well` for the
@@ -1735,27 +1773,28 @@ fn chip(
         .min_w(theme::u(0.0))
         .h(theme::u(theme::CHIP_H))
         .max_w(theme::u(theme::CHIP_MAX_W))
-        .px(theme::u(12.0))
+        .px(theme::u(theme::CHIP_PX))
         .flex()
         .items_center()
-        .gap(theme::u(7.0))
+        .gap(theme::u(theme::GAP_CHIP))
         .rounded(theme::u(theme::RADIUS_PILL))
-        .border_2()
+        .border(theme::u(theme::BORDER))
         .relative()
-        .border_color(theme::border_card())
-        .bg(theme::bg_card())
-        .text_size(theme::u(theme::TEXT_SMALL))
+        .border_color(theme::glass_edge())
+        .bg(theme::glass())
+        .text_size(theme::u(theme::TEXT_CAPTION))
         .font_weight(FontWeight::MEDIUM)
         .text_color(label_colour)
         .cursor_pointer()
-        .hover(|style| style.bg(theme::bg_hover()))
+        .hover(|style| style.bg(theme::glass_hover()))
+        .active(|style| style.bg(theme::glass_pressed()))
         .focus_visible(|style| style.border_color(theme::accent()))
         .overflow_hidden()
         .child(
             div()
                 .flex_none()
                 .text_color(icon_colour)
-                .child(icon.element(theme::u(16.0), icon_colour)),
+                .child(icon.element(theme::u(10.0), icon_colour)),
         )
         .child(
             // One line, always. Without this the label wraps inside a pill
@@ -1770,8 +1809,13 @@ fn chip(
         )
 }
 
-/// Read-only, so recessed and never focusable: an inner shadow under the shared
-/// border, and 8px shorter than the chips beside it.
+/// Read-only and never focusable: bare dot and text, no fill or border, as
+/// the Mac `StatusWell` draws it.
+/// Under 2 GB free on the drive holding `root`.
+fn low_disk(root: &std::path::Path) -> bool {
+    crate::gallery::free_space(root).is_some_and(|free| free < 2 * 1024 * 1024 * 1024)
+}
+
 fn status_well(status: String, dot: gpui::Hsla, pulsing: bool) -> impl IntoElement {
     div()
         .id("capture-status")
@@ -1779,27 +1823,26 @@ fn status_well(status: String, dot: gpui::Hsla, pulsing: bool) -> impl IntoEleme
         .aria_label(status.clone())
         .flex_none()
         .h(theme::u(theme::STATUS_H))
-        .px(theme::u(12.0))
+        .px(theme::u(4.0))
         .flex()
         .items_center()
-        .gap(theme::u(7.0))
-        .rounded(theme::u(theme::RADIUS_PILL))
-        .border_2()
-        .border_color(theme::border_card())
-        .bg(theme::bg_card())
-        .shadow(theme::recessed())
-        .text_size(theme::u(theme::TEXT_SMALL))
+        .gap(theme::u(theme::GAP_CHIP))
+        .text_size(theme::u(theme::TEXT_CAPTION))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(theme::text_pill())
-        .child(motion::status_dot("status-pulse", 7.0, dot, pulsing))
+        .font_features(theme::tabular())
+        .text_color(theme::text_secondary())
+        .child(motion::status_dot(
+            "status-pulse",
+            theme::STATUS_DOT,
+            dot,
+            pulsing,
+        ))
         .child(status)
 }
 
-/// The close fill is deliberately square. Windows 11 already clips the panel to
-/// its own corner radius, so rounding the button too only subtracts: our 12px
-/// arc sat inside DWM's 8px one, and the lune between them painted neither the
-/// hover red nor the desktop - it showed the bare titlebar. Square, the red runs
-/// out to DWM's clip and the corner is red all the way into it.
+/// The close fill takes the window's own corner radius on its top-right
+/// corner and nothing else: square, the red overran DWM's rounded corner; any
+/// larger arc left a lune of bare titlebar inside it.
 ///
 /// Borderless: the titlebar already has an edge, and a second one around each
 /// glyph reads as a nested frame. Hover fill is what separates the buttons.
@@ -1814,13 +1857,27 @@ fn window_button(
     icon: Icon,
     close: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    let hover_bg = if close {
-        theme::danger()
+    // Windows 11 caption-button colours. Every state restyles the glyph as
+    // well as the fill: an `svg` takes its colour from its own style, so the
+    // parent's hover `text_color` never reached it and the glyph sat grey on
+    // the red. Pressed keeps the hover glyph: `Svg` has no `group_active`.
+    let (hover_bg, active_bg, hover_glyph) = if close {
+        (
+            gpui::rgb(0xc42b1c).into(),
+            gpui::rgb(0xb22a1b).into(),
+            gpui::white(),
+        )
     } else {
-        theme::bg_titlebar_hover()
+        (
+            gpui::white().opacity(0.08),
+            gpui::white().opacity(0.05),
+            theme::text_primary(),
+        )
     };
+    let group: SharedString = format!("{id}-group").into();
     div()
         .id(id)
+        .group(group.clone())
         .accessibility_id(id)
         .key_context(context)
         .focusable()
@@ -1828,26 +1885,136 @@ fn window_button(
         .role(Role::Button)
         .aria_label(label)
         .aria_keyshortcuts("Enter Space")
-        .w(theme::u(theme::WIN_BTN_W))
-        .h(theme::u(theme::TITLEBAR_H))
+        // 46 x full bar (28 on the panel): with the 12px glyph below the
+        // insets are (46-12)/2 = 17 and (28-12)/2 = 8, whole pixels both
+        // ways, so the glyph sits exactly in the middle.
+        .w(theme::u(WIN_CAPTION_W))
+        .h_full()
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
-        .text_color(theme::text_muted())
         .cursor_pointer()
         // One `hover` call per element: GPUI panics on a second.
-        .hover(move |style| style.bg(hover_bg).text_color(theme::text_primary()))
+        .hover(move |style| style.bg(hover_bg))
+        .active(move |style| style.bg(active_bg))
+        .when(close, |button| {
+            button.rounded_tr(theme::u(theme::RADIUS_FRAME))
+        })
         // Inside rather than outside, which is the one place in the app that
         // is true. These sit flush in the top right corner of the window, so
-        // the ring the rest of the panel draws 2px clear of itself would be
-        // clipped by the two edges that matter. The glyph is centred by flex
-        // and stays centred inside the border.
+        // a ring drawn clear of the button would be clipped by the edges.
         .border_2()
         .border_color(gpui::transparent_black())
         .focus_visible(|style| style.border_color(theme::accent()))
-        .child(icon.element(theme::u(theme::TITLEBAR_GLYPH), theme::text_muted()))
+        .child(
+            svg()
+                .path(icon.source())
+                .size(theme::u(WIN_CAPTION_GLYPH))
+                .flex_none()
+                .text_color(theme::text_secondary())
+                .group_hover(group, move |style| style.text_color(hover_glyph)),
+        )
 }
+
+/// The caption bar of the editor and preview windows: the panel's dark strip,
+/// title and caption buttons, acting on whichever window it sits in.
+///
+/// These windows move with `WindowControlArea::Drag` rather than the panel's
+/// hand-rolled drag: they are ordinary resizable windows, so the system move
+/// loop also gives them snap and double-click maximise.
+pub(crate) fn window_titlebar(title: impl Into<SharedString>) -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(theme::u(theme::TITLEBAR_H))
+        .bg(theme::bg_titlebar())
+        .child(
+            div()
+                .id("titlebar-drag")
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .pl(theme::u(title_inset()))
+                .window_control_area(gpui::WindowControlArea::Drag)
+                .min_w_0()
+                .child(title_text(title)),
+        )
+        .when(cfg!(not(target_os = "macos")), |bar| {
+            bar.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .h_full()
+                    .items_stretch()
+                    .child(
+                        window_button(
+                            "titlebar-minimize",
+                            t("Minimize"),
+                            "RapidCapMinimize",
+                            Icon::Minimize,
+                            false,
+                        )
+                        .on_action(|_: &MinimizeAction, window, _| window.minimize_window())
+                        .on_click(|_, window, _| window.minimize_window()),
+                    )
+                    .child(
+                        window_button(
+                            "titlebar-close",
+                            t("Close"),
+                            "RapidCapClose",
+                            Icon::Close,
+                            true,
+                        )
+                        .on_action(|_: &CloseAction, window, _| window.remove_window())
+                        .on_click(|_, window, _| window.remove_window()),
+                    ),
+            )
+        })
+}
+
+/// Leading inset of the title in every titlebar: clears the traffic lights on
+/// macOS, lines up with the content's side inset elsewhere.
+fn title_inset() -> f32 {
+    if cfg!(target_os = "macos") {
+        theme::titlebar_leading()
+    } else {
+        theme::SPACE_12
+    }
+}
+
+/// The one window-title style (Mac `RootView.titleRow`): [`theme::TEXT_TITLE`] semibold secondary.
+fn title_text(title: impl Into<SharedString>) -> gpui::Div {
+    div()
+        .text_size(theme::u(theme::TEXT_TITLE))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme::text_secondary())
+        .truncate()
+        .child(title.into())
+}
+
+/// `TitlebarOptions` that hide the system caption so [`window_titlebar`] can
+/// draw; macOS keeps its traffic lights, placed into the bar.
+pub(crate) fn custom_titlebar_options(title: &'static str) -> gpui::TitlebarOptions {
+    gpui::TitlebarOptions {
+        title: Some(title.into()),
+        appears_transparent: true,
+        #[cfg(target_os = "macos")]
+        traffic_light_position: Some(gpui::point(
+            theme::u(theme::TRAFFIC_LIGHT_X),
+            theme::u(theme::TRAFFIC_LIGHT_Y),
+        )),
+        #[cfg(not(target_os = "macos"))]
+        traffic_light_position: None,
+    }
+}
+
+/// Caption button width and glyph: Windows 11's 46px buttons, with an even
+/// glyph so the centring lands on whole pixels.
+const WIN_CAPTION_W: f32 = 46.0;
+const WIN_CAPTION_GLYPH: f32 = 12.0;
 
 /// Back and Open output folder: titlebar buttons that are not window controls.
 ///
@@ -1903,7 +2070,7 @@ impl Render for ErrorDetail {
             .border_color(theme::border_card())
             .bg(theme::bg_card())
             .shadow(theme::floating())
-            .text_size(theme::u(theme::TEXT_SMALL))
+            .text_size(theme::u(theme::TEXT_SECONDARY))
             .text_color(theme::text_primary())
             .child(self.0.clone())
     }
@@ -1979,15 +2146,6 @@ fn window_label(target: Option<&CaptureTarget>) -> String {
         Some(CaptureTarget::Window { process_name, .. }) => process_name.clone(),
         _ => t("Window").to_string(),
     }
-}
-
-/// Last path segment. The chip is 152px wide; a full path never fits and the
-/// tail is the part that identifies it.
-fn folder_label(path: &str) -> String {
-    path.rsplit(['\\', '/'])
-        .find(|segment| !segment.is_empty())
-        .unwrap_or(path)
-        .to_string()
 }
 
 /// The filename, for the saved chip. Falls back to the whole path rather than
@@ -2198,6 +2356,9 @@ pub fn open_main_window(
                 traffic_light_position: None,
             }),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            // Mica behind a translucent body, the closest GPUI gets to Liquid
+            // Glass (spec §7).
+            window_background: theme::window_background(),
             ..Default::default()
         },
         |window, cx| cx.new(|cx| MainWindow::new(window, cx, controller)),
@@ -2214,8 +2375,11 @@ pub fn open_main_window(
     // half-screen default wins the race about one launch in five.
     if let Some(hwnd) = handle.update(cx, |_view, window, _cx| panel_hwnd(window))? {
         remember_main_window(hwnd);
-        place_main_window(theme::scaled(theme::PANEL_W), theme::scaled(theme::PANEL_H));
+        // Lock first: dropping `WS_THICKFRAME` changes the frame, and a size
+        // measured against the old frame left a strip of empty body under the
+        // footer.
         lock_window_size();
+        place_main_window(theme::scaled(theme::PANEL_W), theme::scaled(theme::PANEL_H));
     }
     Ok(handle)
 }
@@ -2369,32 +2533,6 @@ mod tests {
         assert_eq!(window_label(None), "Window");
     }
 
-    #[test]
-    fn folder_chip_shows_the_tail_of_the_path() {
-        assert_eq!(
-            folder_label("C:\\Users\\me\\Documents\\RapidCap"),
-            "RapidCap"
-        );
-        assert_eq!(folder_label("C:/Users/me/Captures/"), "Captures");
-        assert_eq!(folder_label("RapidCap"), "RapidCap");
-    }
-
-    #[test]
-    fn a_chord_another_app_owns_says_so_in_words() {
-        // Amber is the signal, but amber is not a word: a user who cannot pick
-        // the colour out still has to learn the key is dead.
-        let ours = Shortcut {
-            label: "Alt+E".to_string(),
-            registered: true,
-        };
-        let theirs = Shortcut {
-            registered: false,
-            ..ours.clone()
-        };
-        assert_eq!(ours.text(), "Alt+E");
-        assert_eq!(theirs.text(), "Alt+E · taken");
-    }
-
     #[gpui::test]
     fn a_clash_marks_only_the_card_that_lost_its_chord(cx: &mut TestAppContext) {
         let controller = cx.new(|_| {
@@ -2427,11 +2565,9 @@ mod tests {
             let kept = view.shortcut(CaptureCommand::ToggleVideo, cx);
             assert!(!lost.registered);
             assert!(kept.registered);
-            // The chord still prints - the user needs to know which key it is
-            // that another app took.
-            assert!(lost.text().starts_with(&lost.label));
-            assert_ne!(lost.text(), lost.label);
-            assert_eq!(kept.text(), kept.label);
+            // The chord still prints as the plain chord - the user needs to
+            // know which key another app took. The amber and the glyph mark it.
+            assert!(!lost.label.is_empty());
         });
     }
 

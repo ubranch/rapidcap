@@ -34,8 +34,26 @@ impl TrayState {
         }
     }
 
-    /// Hover text. Mirrors the panel's status well — same words, same order.
+    /// Hover text. While a capture runs a left click on the icon stops it, so
+    /// the hover says that; otherwise it is the status line.
     pub fn tooltip(self, state: &CaptureState) -> String {
+        if Self::click_stops(state) {
+            return format!("RapidCap — {}", t("Stop recording"));
+        }
+        self.status(state)
+    }
+
+    /// Whether a left click on the icon stops the capture instead of showing
+    /// the panel: a countdown, a recording, or a paused recording.
+    pub fn click_stops(state: &CaptureState) -> bool {
+        matches!(
+            state,
+            CaptureState::Countdown(_, _) | CaptureState::Recording(_) | CaptureState::Paused(_)
+        )
+    }
+
+    /// The status line. Mirrors the panel's status well — same words, same order.
+    pub fn status(self, state: &CaptureState) -> String {
         let detail = match state {
             CaptureState::Countdown(kind, seconds) => t("{kind} starts in {n}")
                 .replace("{kind}", kind_noun(*kind))
@@ -345,5 +363,20 @@ mod tests {
                 assert!(!text.contains(debris), "{state:?} leaked: {text}");
             }
         }
+    }
+
+    #[test]
+    fn a_running_capture_hovers_as_the_stop_button() {
+        let recording = CaptureState::Recording(CaptureKind::Video);
+        assert!(TrayState::click_stops(&recording));
+        assert_eq!(
+            TrayState::from_capture(&recording).tooltip(&recording),
+            "RapidCap — Stop recording"
+        );
+        assert!(!TrayState::click_stops(&CaptureState::Idle));
+        assert_eq!(
+            TrayState::Idle.tooltip(&CaptureState::Idle),
+            TrayState::Idle.status(&CaptureState::Idle)
+        );
     }
 }

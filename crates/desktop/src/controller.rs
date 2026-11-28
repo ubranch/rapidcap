@@ -93,9 +93,16 @@ impl AppController {
     }
 
     pub fn set_target(&mut self, target: CaptureTarget, cx: &mut Context<Self>) {
-        if let CaptureState::Selecting(kind @ (CaptureKind::Video | CaptureKind::Gif)) = self.state
-        {
-            self.state = CaptureState::Countdown(kind, self.settings.countdown_seconds);
+        match self.state {
+            CaptureState::Selecting(kind @ (CaptureKind::Video | CaptureKind::Gif)) => {
+                self.state = CaptureState::Countdown(kind, self.settings.countdown_seconds);
+            }
+            // The shot is handed off: Esc or a hotkey must not start a second
+            // capture that the first `finish_screenshot` would reset to Idle.
+            CaptureState::Selecting(kind) => self.state = CaptureState::Finalizing(kind),
+            // A stale overlay clicked after the selection ended: emitting would
+            // start a second capture.
+            _ => return,
         }
         self.target = Some(target.clone());
         cx.emit(target);
@@ -173,7 +180,7 @@ impl AppController {
     }
 
     /// Countdown slots offered by the segmented control, in order.
-    pub const COUNTDOWN_CHOICES: [u8; 3] = [0, 3, 5];
+    pub const COUNTDOWN_CHOICES: [u8; 4] = [0, 3, 5, 10];
 
     /// Change a setting, save the file and redraw - once, and only if the edit
     /// changed something.
@@ -298,10 +305,16 @@ impl AppController {
         if matches!(self.state, CaptureState::Error(_)) {
             self.state = CaptureState::Idle;
         }
+        // Stop, and Discard before anything is recorded, are spelled with the
+        // commands the rest of the app already answers, so main and the menus
+        // see one shape for "end this capture".
+        let command = self.resolve(command);
         if matches!(
             command,
             CaptureCommand::CaptureRegion
                 | CaptureCommand::CaptureActiveWindow
+                | CaptureCommand::CaptureDisplay
+                | CaptureCommand::CaptureWindowUnderPointer
                 | CaptureCommand::ToggleVideo
                 | CaptureCommand::ToggleGif
         ) {
@@ -309,14 +322,40 @@ impl AppController {
         }
         let previous = self.state.clone();
         let next = match command {
-            CaptureCommand::CaptureRegion => self.start(CaptureKind::RegionScreenshot),
-            CaptureCommand::CaptureActiveWindow => self.start(CaptureKind::ActiveWindowScreenshot),
+            CaptureCommand::CaptureRegion | CaptureCommand::CaptureDisplay => {
+                self.start(CaptureKind::RegionScreenshot)
+            }
+            CaptureCommand::CaptureActiveWindow | CaptureCommand::CaptureWindowUnderPointer => {
+                self.start(CaptureKind::ActiveWindowScreenshot)
+            }
             CaptureCommand::ToggleVideo => self.toggle_recording(CaptureKind::Video),
             CaptureCommand::ToggleGif => self.toggle_recording(CaptureKind::Gif),
             CaptureCommand::TogglePause => self.toggle_pause(),
             CaptureCommand::Cancel => self.state.clone().cancel().map_err(CommandError::from),
+            CaptureCommand::Restart => match self.state {
+                CaptureState::Recording(kind) | CaptureState::Paused(kind)
+                    if self.target.is_some() =>
+                {
+                    Ok(CaptureState::Countdown(
+                        kind,
+                        self.settings.countdown_seconds,
+                    ))
+                }
+                _ => Err(CommandError::Busy),
+            },
+            CaptureCommand::Discard => match self.state {
+                CaptureState::Recording(_) | CaptureState::Paused(_) => Ok(CaptureState::Idle),
+                _ => Err(CommandError::Busy),
+            },
+            // `resolve` never hands Stop through.
+            CaptureCommand::Stop => Err(CommandError::Busy),
         }?;
         self.state = next;
+        if matches!(command, CaptureCommand::Restart | CaptureCommand::Discard) {
+            // The take is gone; its clock goes with it.
+            self.recorded = Duration::ZERO;
+            self.recording_since = None;
+        }
         match (&previous, &self.state) {
             (CaptureState::Recording(_), CaptureState::Paused(_)) => {
                 if let Some(started) = self.recording_since.take() {
@@ -335,8 +374,36 @@ impl AppController {
             self.target = None;
         }
         cx.emit(command);
+        // A restart re-arms the same target: main starts the countdown and
+        // the new session from this, exactly as it did for the first take.
+        if command == CaptureCommand::Restart
+            && let Some(target) = self.target.clone()
+        {
+            cx.emit(target);
+        }
         cx.notify();
         Ok(())
+    }
+
+    /// The command `dispatch` actually runs for `command` in this state.
+    fn resolve(&self, command: CaptureCommand) -> CaptureCommand {
+        let toggle = |kind| match kind {
+            CaptureKind::Gif => CaptureCommand::ToggleGif,
+            _ => CaptureCommand::ToggleVideo,
+        };
+        match (command, &self.state) {
+            (
+                CaptureCommand::Stop,
+                CaptureState::Countdown(kind, _)
+                | CaptureState::Recording(kind)
+                | CaptureState::Paused(kind),
+            ) => toggle(*kind),
+            (CaptureCommand::Discard, CaptureState::Countdown(kind, _)) => toggle(*kind),
+            (CaptureCommand::Stop | CaptureCommand::Discard, CaptureState::Selecting(_)) => {
+                CaptureCommand::Cancel
+            }
+            _ => command,
+        }
     }
 
     fn start(&self, kind: CaptureKind) -> Result<CaptureState, CommandError> {
@@ -454,11 +521,64 @@ mod tests {
             height: 200,
         });
         controller.update(cx, |controller, cx| {
+            controller
+                .dispatch(CaptureCommand::CaptureRegion, cx)
+                .unwrap();
             controller.set_target(target.clone(), cx)
         });
         assert_eq!(
             controller.read_with(cx, |controller, _| controller.target().cloned()),
             Some(target)
+        );
+    }
+
+    #[gpui::test]
+    fn stale_target_after_selection_is_ignored(cx: &mut TestAppContext) {
+        let controller = cx.new(|_| AppController::new(Settings::default(), paths()));
+        let region = |width| {
+            rapidcap_capture::CaptureTarget::Region(rapidcap_capture::PhysicalRegion {
+                x: 0,
+                y: 0,
+                width,
+                height: 480,
+            })
+        };
+        controller.update(cx, |controller, cx| {
+            controller
+                .dispatch(CaptureCommand::CaptureDisplay, cx)
+                .unwrap();
+            controller.set_target(region(640), cx);
+            controller.set_target(region(320), cx);
+            assert_eq!(controller.target(), Some(&region(640)));
+        });
+    }
+
+    #[gpui::test]
+    fn screenshot_target_blocks_cancel_and_new_capture(cx: &mut TestAppContext) {
+        let controller = cx.new(|_| AppController::new(Settings::default(), paths()));
+        controller.update(cx, |controller, cx| {
+            controller
+                .dispatch(CaptureCommand::CaptureWindowUnderPointer, cx)
+                .unwrap();
+            controller.set_target(
+                rapidcap_capture::CaptureTarget::Region(rapidcap_capture::PhysicalRegion {
+                    x: 0,
+                    y: 0,
+                    width: 640,
+                    height: 480,
+                }),
+                cx,
+            );
+            assert!(controller.dispatch(CaptureCommand::Cancel, cx).is_err());
+            assert!(
+                controller
+                    .dispatch(CaptureCommand::CaptureRegion, cx)
+                    .is_err()
+            );
+        });
+        assert_eq!(
+            controller.read_with(cx, |controller, _| controller.state().clone()),
+            CaptureState::Finalizing(CaptureKind::ActiveWindowScreenshot)
         );
     }
 
@@ -672,6 +792,94 @@ mod tests {
         controller.update(cx, |controller, cx| {
             controller
                 .dispatch(CaptureCommand::CaptureRegion, cx)
+                .unwrap();
+        });
+        assert_eq!(
+            controller.read_with(cx, |controller, _| controller.state().clone()),
+            CaptureState::Selecting(CaptureKind::RegionScreenshot)
+        );
+    }
+
+    fn recording(cx: &mut TestAppContext, kind: CaptureKind) -> gpui::Entity<AppController> {
+        let controller = cx.new(|_| AppController::new(Settings::default(), paths()));
+        controller.update(cx, |controller, cx| {
+            controller.set_state_for_test(CaptureState::Recording(kind));
+            controller.target = Some(rapidcap_capture::CaptureTarget::Region(
+                rapidcap_capture::PhysicalRegion {
+                    x: 0,
+                    y: 0,
+                    width: 640,
+                    height: 480,
+                },
+            ));
+            cx.notify();
+        });
+        controller
+    }
+
+    #[gpui::test]
+    fn restart_counts_down_again_on_the_same_target(cx: &mut TestAppContext) {
+        let controller = recording(cx, CaptureKind::Gif);
+        controller.update(cx, |controller, cx| {
+            controller.dispatch(CaptureCommand::Restart, cx).unwrap();
+        });
+        controller.read_with(cx, |controller, _| {
+            assert_eq!(
+                controller.state(),
+                &CaptureState::Countdown(CaptureKind::Gif, Settings::default().countdown_seconds)
+            );
+            assert!(controller.target().is_some());
+            assert_eq!(controller.recording_elapsed(), Duration::ZERO);
+        });
+    }
+
+    #[gpui::test]
+    fn discard_goes_idle_and_forgets_the_target(cx: &mut TestAppContext) {
+        let controller = recording(cx, CaptureKind::Video);
+        controller.update(cx, |controller, cx| {
+            controller.dispatch(CaptureCommand::Discard, cx).unwrap();
+        });
+        controller.read_with(cx, |controller, _| {
+            assert_eq!(controller.state(), &CaptureState::Idle);
+            assert!(controller.target().is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn stop_finishes_the_running_kind_and_cancels_a_countdown(cx: &mut TestAppContext) {
+        let controller = recording(cx, CaptureKind::Gif);
+        controller.update(cx, |controller, cx| {
+            controller.dispatch(CaptureCommand::Stop, cx).unwrap();
+        });
+        assert_eq!(
+            controller.read_with(cx, |controller, _| controller.state().clone()),
+            CaptureState::Finalizing(CaptureKind::Gif)
+        );
+        controller.update(cx, |controller, cx| {
+            controller.set_state_for_test(CaptureState::Countdown(CaptureKind::Video, 5));
+            controller.dispatch(CaptureCommand::Stop, cx).unwrap();
+        });
+        assert_eq!(
+            controller.read_with(cx, |controller, _| controller.state().clone()),
+            CaptureState::Idle
+        );
+    }
+
+    #[gpui::test]
+    fn restart_and_discard_need_a_take(cx: &mut TestAppContext) {
+        let controller = cx.new(|_| AppController::new(Settings::default(), paths()));
+        for command in [CaptureCommand::Restart, CaptureCommand::Discard] {
+            let result = controller.update(cx, |controller, cx| controller.dispatch(command, cx));
+            assert_eq!(result, Err(CommandError::Busy), "{command:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn pointer_screenshots_start_a_screenshot_selection(cx: &mut TestAppContext) {
+        let controller = cx.new(|_| AppController::new(Settings::default(), paths()));
+        controller.update(cx, |controller, cx| {
+            controller
+                .dispatch(CaptureCommand::CaptureDisplay, cx)
                 .unwrap();
         });
         assert_eq!(

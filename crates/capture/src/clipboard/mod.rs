@@ -14,7 +14,29 @@ mod windows;
 #[cfg(target_os = "macos")]
 pub use macos::{write_clipboard, write_clipboard_file, write_clipboard_text};
 #[cfg(windows)]
-pub use windows::{write_clipboard, write_clipboard_file, write_clipboard_text};
+pub use windows::{
+    add_clipboard_file, write_clipboard, write_clipboard_file, write_clipboard_image,
+    write_clipboard_text,
+};
+
+/// macOS keeps the one write after the save: no early image-only write, so
+/// the later full write always goes ahead.
+#[cfg(target_os = "macos")]
+pub fn write_clipboard_image(
+    _rgba: &[u8],
+    _width: u32,
+    _height: u32,
+) -> Result<u64, ClipboardError> {
+    Ok(0)
+}
+
+#[cfg(target_os = "macos")]
+pub fn add_clipboard_file(
+    capture: &crate::SavedCapture,
+    _token: u64,
+) -> Result<bool, ClipboardError> {
+    write_clipboard(capture).map(|()| true)
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClipboardError(pub(crate) String);

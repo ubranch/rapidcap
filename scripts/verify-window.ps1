@@ -33,8 +33,8 @@ public class RcInput {
 # Pinned to DPI-*unaware* on purpose, which is the opposite of what
 # verify-design.ps1 wants and for the opposite reason. That script measures
 # rendered pixels, so it needs the physical grid. This one drives input and
-# matches the panel on its size, and every constant below - the 380..460 gate,
-# the cursor positions - is written in logical pixels. Left un-pinned, the
+# matches the panel on its size, and every constant below - the cursor
+# positions - is written in logical pixels. Left un-pinned, the
 # thread's awareness depends on which assemblies happened to load, so the panel
 # measures 400 wide on one run and 500 on another and the finder stops finding
 # it. Windows virtualises both the rects and the cursor here, consistently.
@@ -94,12 +94,13 @@ Write-Host ""
 # --- drag ------------------------------------------------------------------
 $before = New-Object RcInput+RECT
 [void][RcInput]::GetWindowRect($h, [ref]$before)
-[void][RcInput]::SetCursorPos($origin.X + (Du 60), $origin.Y + (Du 15))
+# TITLEBAR_H is 40, so y=20 is the middle of the bar.
+[void][RcInput]::SetCursorPos($origin.X + (Du 60), $origin.Y + (Du 20))
 Start-Sleep -Milliseconds 250
 [RcInput]::mouse_event(0x0002, 0, 0, 0, [IntPtr]::Zero)
 Start-Sleep -Milliseconds 120
 foreach ($step in 1..6) {
-  [void][RcInput]::SetCursorPos($origin.X + (Du 60) + ($step * 20), $origin.Y + (Du 15) + ($step * 10))
+  [void][RcInput]::SetCursorPos($origin.X + (Du 60) + ($step * 20), $origin.Y + (Du 20) + ($step * 10))
   Start-Sleep -Milliseconds 80
 }
 [RcInput]::mouse_event(0x0004, 0, 0, 0, [IntPtr]::Zero)
@@ -115,7 +116,9 @@ Check "titlebar drag moves the panel" (([Math]::Abs($dx - 120) -le 2) -and ([Mat
 Check "the panel stays where it was dropped" ($dx -ne 0 -or $dy -ne 0) "snapped back to its starting rect"
 
 # --- minimise --------------------------------------------------------------
-[void][RcInput]::SetCursorPos($origin.X + (Du 341) + ($after.L - $before.L), $origin.Y + (Du 15) + ($after.T - $before.T))
+# Window buttons are WIN_BTN_W 34 wide, flush right on the 372 panel:
+# minimise spans 304..338 (centre 321), close 338..372 (centre 355).
+[void][RcInput]::SetCursorPos($origin.X + (Du 321) + ($after.L - $before.L), $origin.Y + (Du 20) + ($after.T - $before.T))
 Start-Sleep -Milliseconds 250
 [RcInput]::mouse_event(0x0002, 0, 0, 0, [IntPtr]::Zero)
 Start-Sleep -Milliseconds 90
@@ -131,7 +134,7 @@ Check "the tray brings the panel back" ([RcInput]::IsWindowVisible($h)) "SW_REST
 # --- close -----------------------------------------------------------------
 $spot = New-Object RcInput+POINT
 [void][RcInput]::ClientToScreen($h, [ref]$spot)
-[void][RcInput]::SetCursorPos($spot.X + (Du 383), $spot.Y + (Du 15))
+[void][RcInput]::SetCursorPos($spot.X + (Du 355), $spot.Y + (Du 20))
 Start-Sleep -Milliseconds 250
 [RcInput]::mouse_event(0x0002, 0, 0, 0, [IntPtr]::Zero)
 Start-Sleep -Milliseconds 90

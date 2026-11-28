@@ -36,7 +36,11 @@ objc2-foundation.workspace = true
 objc2-quartz-core.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows.workspace = true
+# IMMDevice::Activate, for the preview's WASAPI sound, sits behind these two.
+windows = { workspace = true, features = [
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Variant",
+] }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0.11"

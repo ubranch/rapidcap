@@ -136,13 +136,13 @@ if (Test-Path $log) {
   }
 }
 Check "the hotkey manager has a message window" ([RcSys]::HasClass([uint32]$proc.Id, "global_hotkey_app")) "no global_hotkey_app window"
-Check "the app survives hotkeys another program already owns" ($taken.Count -lt 5) "all five hotkeys were refused"
+Check "the app survives hotkeys another program already owns" ($taken.Count -lt 9) "all nine hotkeys were refused"
 if ($taken.Count -gt 0) {
-  Write-Host ("  NOTE  {0} of 5 hotkeys are registered to other software on this machine: {1}" -f $taken.Count, ($taken -join ', ')) -ForegroundColor DarkYellow
+  Write-Host ("  NOTE  {0} of 9 hotkeys are registered to other software on this machine: {1}" -f $taken.Count, ($taken -join ', ')) -ForegroundColor DarkYellow
 }
 if (-not $keysWork) {
   Skip "a registered hotkey fires" "this session swallows synthetic keystrokes - GetAsyncKeyState never sees them"
-} elseif ($taken.Count -ge 5) {
+} elseif ($taken.Count -ge 9) {
   Skip "a registered hotkey fires" "no hotkey registered, nothing to fire"
 } else {
   # Alt+E is the region hotkey - the one that opens a window you can see.
@@ -202,7 +202,7 @@ Check "--probe prints JSON" ($null -ne $json) "not parseable: $probe"
 if ($json) {
   Check "--probe reports the app id" ($json.app_id -eq 'com.inspire.rapidcap') "got $($json.app_id)"
   Check "--probe reports the output folder" ($json.output -like '*RapidCap*Screenshots*') "got $($json.output)"
-  Check "--probe lists five hotkeys" ($json.hotkeys.Count -eq 5) "got $($json.hotkeys.Count)"
+  Check "--probe lists nine hotkeys" ($json.hotkeys.Count -eq 9) "got $($json.hotkeys.Count)"
 }
 
 Write-Host ""

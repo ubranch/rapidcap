@@ -27,13 +27,14 @@ pub const WIDTH: f32 = 212.0;
 /// The wide variant, for menus that list device names.
 pub const WIDTH_WIDE: f32 = 248.0;
 
+// NSMenu / NSPopUpButton metrics from the Mac app (pixel spec §6).
 const PADDING: f32 = 5.0;
-const RADIUS: f32 = 10.0;
+const RADIUS: f32 = 8.0;
 /// Item radius. Smaller than the surface it sits inside, so the hover fill
 /// stays clear of the corner rather than fighting it.
-const ITEM_RADIUS: f32 = 6.0;
-const ITEM_H: f32 = 32.0;
-const ITEM_PX: f32 = 10.0;
+const ITEM_RADIUS: f32 = 5.0;
+const ITEM_H: f32 = 24.0;
+const ITEM_PX: f32 = 8.0;
 const ITEM_GAP: f32 = 9.0;
 /// The tick column. Reserved on every row, ticked or not, so a label does not
 /// shift sideways when the selection moves onto it.
@@ -189,7 +190,7 @@ fn header(label: SharedString) -> impl IntoElement {
         .pt(theme::u(7.0))
         .px(theme::u(ITEM_PX))
         .pb(theme::u(5.0))
-        .text_size(theme::u(theme::TEXT_TINY))
+        .text_size(theme::u(theme::TEXT_CAPTION))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme::text_muted())
         // GPUI has no letter-spacing, so the 0.06em tracking the design asks
@@ -216,7 +217,7 @@ fn empty(sentence: SharedString) -> impl IntoElement {
     div()
         .px(theme::u(ITEM_PX))
         .py(theme::u(7.0))
-        .text_size(theme::u(theme::TEXT_MICRO))
+        .text_size(theme::u(theme::TEXT_CAPTION))
         .text_color(theme::text_muted())
         .child(sentence)
 }
@@ -240,7 +241,9 @@ fn item(spec: &Item, highlighted: bool) -> gpui::Stateful<gpui::Div> {
         .items_center()
         .gap(theme::u(ITEM_GAP))
         .rounded(theme::u(ITEM_RADIUS))
-        .text_size(theme::u(theme::TEXT_SMALL))
+        .text_size(theme::u(theme::TEXT_SECONDARY))
+        // Regular weight, like an NSMenu row.
+        .font_weight(FontWeight::NORMAL)
         .text_color(text)
         .child(
             div()
@@ -260,7 +263,7 @@ fn item(spec: &Item, highlighted: bool) -> gpui::Stateful<gpui::Div> {
         .children(spec.detail.clone().map(|detail| {
             div()
                 .flex_none()
-                .text_size(theme::u(theme::TEXT_MICRO))
+                .text_size(theme::u(theme::TEXT_CAPTION))
                 .text_color(theme::text_muted())
                 .child(detail)
         }));
@@ -271,6 +274,7 @@ fn item(spec: &Item, highlighted: bool) -> gpui::Stateful<gpui::Div> {
             // keyboard highlight therefore has to be the same fill applied
             // directly, not a second hover rule.
             .hover(|style| style.bg(theme::bg_hover()))
+            .active(|style| style.bg(theme::glass_pressed()))
             // Focus stays on the pill that opened the menu, so the highlighted
             // row has to claim it: without this a screen reader announces the
             // combo box again on every arrow press and never the row.

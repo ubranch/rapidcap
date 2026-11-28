@@ -29,7 +29,7 @@ use windows::{
                 DwmGetWindowAttribute, DwmSetWindowAttribute,
             },
             Gdi::{
-                CombineRgn, CreateRectRgn, CreateSolidBrush, DeleteObject, GetMonitorInfoW,
+                CombineRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, GetMonitorInfoW,
                 HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
                 MonitorFromWindow, RGN_DIFF, SetWindowRgn,
             },
@@ -39,63 +39,33 @@ use windows::{
             HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
         },
         System::Threading::{
-            CreateMutexW, GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32,
-            PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+            CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, OpenProcess,
+            PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+            SetEvent, WaitForSingleObject,
         },
         UI::{
-            HiDpi::GetDpiForWindow,
+            HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
             Shell::{
                 FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
                 FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW, ShellExecuteW,
             },
             WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, FindWindowW, GW_HWNDNEXT, GWL_STYLE,
-                GetClientRect, GetCursorPos, GetSystemMetrics, GetTopWindow, GetWindow,
+                ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, FindWindowW,
+                GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetCursorPos, GetSystemMetrics,
                 GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_NOTOPMOST,
-                HWND_TOPMOST, IsIconic, IsWindowVisible, LWA_ALPHA, RegisterClassW, SM_CXSMICON,
-                SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-                SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-                SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
-                SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW,
-                SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WNDCLASSW, WS_CAPTION,
-                WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-                WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+                HWND_TOPMOST, LWA_ALPHA, RegisterClassW, SM_CXSMICON, SM_CXVIRTUALSCREEN,
+                SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_RESTORE,
+                SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetLayeredWindowAttributes,
+                SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+                WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED,
+                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+                WS_MAXIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
             },
         },
     },
     core::{PCWSTR, PWSTR, w},
 };
-
-pub fn window_target_at(point: (i32, i32)) -> anyhow::Result<CaptureTarget> {
-    let current_process = unsafe { GetCurrentProcessId() };
-    let mut hwnd = unsafe { GetTopWindow(None) }.context("find top window")?;
-    loop {
-        let mut process_id = 0;
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut process_id)) };
-        if unsafe { IsWindowVisible(hwnd).as_bool() }
-            && !unsafe { IsIconic(hwnd).as_bool() }
-            && let Ok(rect) = window_rect(hwnd)
-            && window_candidate_contains(rect, point, process_id, current_process)
-            && let Ok(target) = capture_target_for_hwnd(hwnd)
-        {
-            return Ok(target);
-        }
-        hwnd = unsafe { GetWindow(hwnd, GW_HWNDNEXT) }.context("walk top-level windows")?;
-    }
-}
-
-fn window_candidate_contains(
-    rect: RECT,
-    point: (i32, i32),
-    process_id: u32,
-    current_process: u32,
-) -> bool {
-    process_id != current_process
-        && point.0 >= rect.left
-        && point.0 < rect.right
-        && point.1 >= rect.top
-        && point.1 < rect.bottom
-}
 
 fn window_rect(hwnd: HWND) -> anyhow::Result<RECT> {
     let mut rect = RECT::default();
@@ -155,17 +125,52 @@ fn process_name(process: HANDLE) -> anyhow::Result<String> {
 
 pub struct SingleInstance(HANDLE);
 
+/// Signalled by a second launch; the running instance shows its panel.
+const SHOW_EVENT: PCWSTR = w!("Local\\com.inspire.rapidcap.show");
+
 impl SingleInstance {
     pub fn acquire() -> anyhow::Result<Option<Self>> {
         let handle = unsafe { CreateMutexW(None, false, w!("Local\\com.inspire.rapidcap")) }
             .context("create RapidCap instance mutex")?;
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             unsafe { CloseHandle(handle) }.context("close secondary instance mutex")?;
-            activate_existing_window();
+            wake_running_instance();
             return Ok(None);
         }
+        listen_for_second_launch();
         Ok(Some(Self(handle)))
     }
+}
+
+/// A second launch asks the running instance to show its panel. The running
+/// process may be hidden in the tray with no title to find, so a named event
+/// carries the request; the window lookup is only the fallback.
+fn wake_running_instance() {
+    let Ok(event) = (unsafe { OpenEventW(EVENT_MODIFY_STATE, false, SHOW_EVENT) }) else {
+        activate_existing_window();
+        return;
+    };
+    unsafe {
+        // This process was just launched by the user, so it owns the
+        // foreground right; hand it over or the panel opens behind.
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = SetEvent(event);
+        let _ = CloseHandle(event);
+    }
+}
+
+fn listen_for_second_launch() {
+    let Ok(event) = (unsafe { CreateEventW(None, false, false, SHOW_EVENT) }) else {
+        return;
+    };
+    // Raw value: `HANDLE` is not `Send`. Lives for the whole process.
+    let event = event.0 as isize;
+    thread::spawn(move || {
+        loop {
+            unsafe { WaitForSingleObject(HANDLE(event as *mut _), INFINITE) };
+            show_main_window();
+        }
+    });
 }
 
 impl Drop for SingleInstance {
@@ -184,6 +189,10 @@ static PANEL: OnceLock<isize> = OnceLock::new();
 
 pub fn remember_main_window(handle: isize) {
     let _ = PANEL.set(handle);
+}
+
+pub fn panel_handle() -> Option<isize> {
+    PANEL.get().copied()
 }
 
 fn panel() -> Option<HWND> {
@@ -251,7 +260,7 @@ pub fn place_main_window(client_width: f32, client_height: f32) {
 /// The one exception is a bottom edge that would leave the work area, which is
 /// the normal case for a panel parked near the taskbar. Then the window slides
 /// up by exactly as much as it overflowed.
-pub fn resize_main_window(client_height: f32) {
+pub fn resize_main_window(client_width: f32, client_height: f32) {
     let Some(window) = panel() else { return };
     let scale = unsafe { GetDpiForWindow(window) } as f32 / 96.0;
     let mut frame = RECT::default();
@@ -261,28 +270,33 @@ pub fn resize_main_window(client_height: f32) {
     {
         return;
     }
+    let chrome_x = (frame.right - frame.left) - client.right;
     let chrome_y = (frame.bottom - frame.top) - client.bottom;
+    let width = (client_width * scale).round() as i32 + chrome_x;
     let height = (client_height * scale).round() as i32 + chrome_y;
-    if height == frame.bottom - frame.top {
+    if width == frame.right - frame.left && height == frame.bottom - frame.top {
         return;
     }
-    let width = frame.right - frame.left;
 
     let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
+    // Top-left stays anchored; a screen that grows past the work area's
+    // right or bottom edge is pulled back inside it.
+    let mut x = frame.left;
     let mut y = frame.top;
     if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
         let work = info.rcWork;
+        x = x.min(work.right - width).max(work.left);
         y = y.min(work.bottom - height).max(work.top);
     }
     unsafe {
         let _ = SetWindowPos(
             window,
             None,
-            frame.left,
+            x,
             y,
             width,
             height,
@@ -480,9 +494,10 @@ fn frame_window() -> Option<HWND> {
     }
     .ok()?;
     unsafe {
-        let _ = SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA);
-        // Windows 11 rounds every top-level window. A traced rectangle with
-        // rounded corners does not line up with the rectangle being recorded.
+        // Accent at 90%, as the Mac draws the frame.
+        let _ = SetLayeredWindowAttributes(window, COLORREF(0), 230, LWA_ALPHA);
+        // The rounding comes from the window region below; DWM's own 8px
+        // corner would be drawn on top of it and soften the ring a second time.
         let square = DWMWCP_DONOTROUND;
         let _ = DwmSetWindowAttribute(
             window,
@@ -508,16 +523,43 @@ fn frame_colour() -> u32 {
     channel(colour.r) | (channel(colour.g) << 8) | (channel(colour.b) << 16)
 }
 
-/// Trace `region` with a `thickness`-pixel border, in device pixels.
-pub fn show_recording_frame(region: &PhysicalRegion, thickness: u32) {
+/// Frame stroke and corner radius, in logical pixels, as on the Mac.
+const FRAME_LOGICAL: f32 = 2.0;
+const FRAME_RADIUS: f32 = 8.0;
+
+/// Trace `region` with a rounded accent ring, in device pixels.
+///
+/// The width is the Mac's 2 logical pixels at the DPI of the region's own
+/// display; `_thickness` is the shared signature's physical width and is not
+/// what Windows draws.
+pub fn show_recording_frame(region: &PhysicalRegion, _thickness: u32) {
     let Some(window) = frame_window() else { return };
-    let thickness = thickness.max(1) as i32;
+    let centre = POINT {
+        x: region.x + region.width as i32 / 2,
+        y: region.y + region.height as i32 / 2,
+    };
+    let monitor = unsafe { MonitorFromPoint(centre, MONITOR_DEFAULTTONEAREST) };
+    let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+    let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+    let scale = dpi_x as f32 / 96.0;
+    let thickness = ((FRAME_LOGICAL * scale).round() as i32).max(1);
+    let radius = (FRAME_RADIUS * scale).round() as i32;
     let width = region.width as i32 + thickness * 2;
     let height = region.height as i32 + thickness * 2;
 
     unsafe {
-        let outer = CreateRectRgn(0, 0, width, height);
-        let inner = CreateRectRgn(thickness, thickness, width - thickness, height - thickness);
+        // `CreateRoundRectRgn` excludes its right and bottom edges, hence +1,
+        // and takes the ellipse's diameter rather than the radius.
+        let outer_d = (radius + thickness) * 2;
+        let outer = CreateRoundRectRgn(0, 0, width + 1, height + 1, outer_d, outer_d);
+        let inner = CreateRoundRectRgn(
+            thickness,
+            thickness,
+            width - thickness + 1,
+            height - thickness + 1,
+            radius * 2,
+            radius * 2,
+        );
         CombineRgn(Some(outer), Some(outer), Some(inner), RGN_DIFF);
         let _ = DeleteObject(inner.into());
         // Ownership of `outer` passes to the window on success.
@@ -563,6 +605,11 @@ pub fn hide_recording_frame() {
 /// before. Nothing else in the recording depends on it, so a failure is not
 /// worth aborting a take over.
 pub fn exclude_from_capture(handle: isize) {
+    // RAPIDCAP_CAPTURABLE=1 leaves overlays visible to screen capture, so the
+    // UI itself can be screenshotted while checking it.
+    if std::env::var_os("RAPIDCAP_CAPTURABLE").is_some() {
+        return;
+    }
     // SAFETY: the window belongs to this process, which is what the call
     // requires.
     let _ = unsafe { SetWindowDisplayAffinity(HWND(handle as *mut _), WDA_EXCLUDEFROMCAPTURE) };
@@ -621,6 +668,17 @@ pub fn monitor_under_cursor() -> anyhow::Result<(DisplayId, PhysicalRegion)> {
     monitor_at(point)
 }
 
+/// The top-level window under the cursor, skipping RapidCap's own: the same
+/// visible, uncloaked list and hit test the selection overlay uses.
+pub fn window_under_cursor() -> anyhow::Result<CaptureTarget> {
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point) }?;
+    let windows = super::window_rects::visible_windows();
+    let hit = super::window_rects::topmost_at(&windows, (point.x, point.y))
+        .context("no window under the cursor")?;
+    capture_target_for_hwnd(HWND(hit.hwnd as *mut _))
+}
+
 /// The monitor a capture rectangle sits on, by its centre.
 ///
 /// The cursor is the wrong question once a selection can cross monitors: the
@@ -677,6 +735,53 @@ fn monitor_at(point: POINT) -> anyhow::Result<(DisplayId, PhysicalRegion)> {
             height: (bounds.bottom - bounds.top) as u32,
         },
     ))
+}
+
+/// The work area (monitor less the taskbar) and DPI scale of the monitor
+/// holding `region`'s centre, or the cursor's monitor without one.
+pub fn work_area(region: Option<&PhysicalRegion>) -> Option<(PhysicalRegion, f32)> {
+    let point = match region {
+        Some(region) => POINT {
+            x: region.x + region.width as i32 / 2,
+            y: region.y + region.height as i32 / 2,
+        },
+        None => {
+            let mut point = POINT::default();
+            unsafe { GetCursorPos(&mut point) }.ok()?;
+            point
+        }
+    };
+    let monitor: HMONITOR = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetMonitorInfoW(monitor, &mut info) }.ok().ok()?;
+    let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+    let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+    let work = info.rcWork;
+    Some((
+        PhysicalRegion {
+            x: work.left,
+            y: work.top,
+            width: (work.right - work.left) as u32,
+            height: (work.bottom - work.top) as u32,
+        },
+        dpi_x as f32 / 96.0,
+    ))
+}
+
+/// Mark a window as never taking activation, so clicks on it leave focus
+/// where the user had it.
+pub fn set_no_activate(handle: isize) {
+    let window = HWND(handle as *mut _);
+    unsafe {
+        let style = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32
+            | WS_EX_NOACTIVATE.0
+            | WS_EX_TOOLWINDOW.0
+            | WS_EX_TOPMOST.0;
+        SetWindowLongPtrW(window, GWL_EXSTYLE, style as isize);
+    }
 }
 
 /// Hand a folder or a file to the shell.
@@ -780,24 +885,6 @@ pub fn move_to_trash(path: &Path) -> anyhow::Result<()> {
         anyhow::bail!("the shell aborted the delete");
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pointer_selects_only_external_window_containing_point() {
-        let rect = RECT {
-            left: 100,
-            top: 200,
-            right: 500,
-            bottom: 600,
-        };
-        assert!(window_candidate_contains(rect, (300, 400), 42, 7));
-        assert!(!window_candidate_contains(rect, (99, 400), 42, 7));
-        assert!(!window_candidate_contains(rect, (300, 400), 7, 7));
-    }
 }
 
 /// Settings › Accessibility › Text size, as a multiplier.
