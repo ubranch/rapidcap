@@ -70,6 +70,7 @@ pub struct RegionOverlay {
     /// Top-level windows when the overlay opened, top-most first.
     windows: Vec<WindowRect>,
     focus_handle: FocusHandle,
+    _selection_ended: Subscription,
 }
 
 impl RegionOverlay {
@@ -94,6 +95,14 @@ impl RegionOverlay {
             }
         })
         .detach();
+        // Any way the selection ends - a cancel, a target picked elsewhere -
+        // the overlay goes with it, or it lingers over the screen.
+        let selection_ended =
+            cx.observe_in(&controller, window, |_this, controller, window, cx| {
+                if !matches!(controller.read(cx).state(), CaptureState::Selecting(_)) {
+                    window.remove_window();
+                }
+            });
         Self {
             controller,
             kind,
@@ -106,6 +115,7 @@ impl RegionOverlay {
             frozen,
             windows,
             focus_handle,
+            _selection_ended: selection_ended,
         }
     }
 
@@ -779,7 +789,8 @@ pub(crate) fn hide_for_freeze(_cx: &mut App) -> Vec<isize> {
             Graphics::Dwm::DwmFlush,
             System::Threading::GetCurrentThreadId,
             UI::WindowsAndMessaging::{
-                EnumThreadWindows, IsIconic, IsWindowVisible, SW_HIDE, ShowWindow,
+                EnumThreadWindows, GetWindowDisplayAffinity, IsIconic, IsWindowVisible, SW_HIDE,
+                ShowWindow, WDA_EXCLUDEFROMCAPTURE,
             },
         },
         core::BOOL,
@@ -787,7 +798,12 @@ pub(crate) fn hide_for_freeze(_cx: &mut App) -> Vec<isize> {
     unsafe extern "system" fn visit(hwnd: HWND, found: LPARAM) -> BOOL {
         // SAFETY: `found` is the `Vec` passed below, alive for the whole walk.
         let found = unsafe { &mut *(found.0 as *mut Vec<isize>) };
-        if unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() } {
+        let mut affinity = 0;
+        // Windows excluded from capture - the selection overlay, the toast -
+        // are not in the grab anyway; hiding them would only re-show them.
+        let excluded = unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) }.is_ok()
+            && affinity == WDA_EXCLUDEFROMCAPTURE.0;
+        if !excluded && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() } {
             found.push(hwnd.0 as isize);
         }
         true.into()
@@ -890,6 +906,15 @@ fn grab(monitor: &PhysicalRegion) -> Option<Frozen> {
     }
 }
 
+/// Close every selection overlay on screen.
+pub(crate) fn close_region_overlays(cx: &mut App) {
+    for handle in cx.windows() {
+        if let Some(handle) = handle.downcast::<RegionOverlay>() {
+            let _ = handle.update(cx, |_view, window, _cx| window.remove_window());
+        }
+    }
+}
+
 pub fn open_region_overlay(
     cx: &mut App,
     controller: Entity<AppController>,
@@ -898,6 +923,8 @@ pub fn open_region_overlay(
         CaptureState::Selecting(kind) => *kind,
         state => anyhow::bail!("selector opened from invalid state: {state:?}"),
     };
+    // A selection still open from an earlier hotkey would stay under this one.
+    close_region_overlays(cx);
     // The window covers every display, not the one under the pointer: a scrim
     // over one monitor leaves the others bright and live, so a modal selection
     // reads as a half-applied effect and a drag that crosses a seam runs off the

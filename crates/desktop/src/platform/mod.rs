@@ -45,10 +45,11 @@ mod windows;
 #[cfg(target_os = "macos")]
 pub use macos::{
     SingleInstance, blur_behind, drag_main_window, exclude_from_capture, hide_main_window,
-    hide_recording_frame, lock_window_size, monitor_containing, monitor_under_cursor,
-    move_to_trash, open_path, place_main_window, place_window, remember_main_window,
-    resize_main_window, reveal_path, set_panel_recordable, show_main_window, show_recording_frame,
-    text_scale, tray_icon_size, virtual_screen, window_drag_grab, window_target_at,
+    hide_recording_frame, hide_windows_from_capture, lock_window_size, monitor_containing,
+    monitor_under_cursor, move_to_trash, open_path, place_main_window, place_window,
+    remember_main_window, resize_main_window, restore_windows_to_capture, reveal_path,
+    set_panel_recordable, show_main_window, show_recording_frame, text_scale, tray_icon_size,
+    virtual_screen, window_drag_grab, window_target_at,
 };
 #[cfg(windows)]
 pub use windows::{

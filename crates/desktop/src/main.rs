@@ -232,6 +232,16 @@ fn main() -> anyhow::Result<()> {
                 {
                     match platform::pointer_target(*command) {
                         Ok(target) => {
+                            let screenshot = matches!(
+                                controller.read(cx).state(),
+                                CaptureState::Selecting(
+                                    CaptureKind::RegionScreenshot
+                                        | CaptureKind::ActiveWindowScreenshot
+                                )
+                            );
+                            // The selection is over: its overlay must not be
+                            // hidden for the grab and then shown again.
+                            overlay::close_region_overlays(cx);
                             // Both read monitor pixels, so a panel, Preview or
                             // Editor over the target would land in the shot:
                             // grab now, with every RapidCap window hidden, and
@@ -241,12 +251,30 @@ fn main() -> anyhow::Result<()> {
                                 let (CaptureTarget::Region(region)
                                 | CaptureTarget::Window { region, .. }) = &target;
                                 let hidden = overlay::hide_for_freeze(cx);
-                                match rapidcap_capture::freeze_screen(region) {
+                                let grabbed = rapidcap_capture::freeze_screen(region);
+                                overlay::reminimize(&hidden);
+                                match grabbed {
                                     Ok(screen) => rapidcap_capture::hold_frozen(Arc::new(screen)),
+                                    // A live capture now would see the windows
+                                    // just shown again, so the shot fails instead.
+                                    Err(error) if screenshot => {
+                                        tracing::error!(%error, "grab under pointer");
+                                        let _ = controller.update(cx, |controller, cx| {
+                                            controller.dispatch(CaptureCommand::Cancel, cx)
+                                        });
+                                        return;
+                                    }
                                     Err(error) => tracing::warn!(%error, "grab under pointer"),
                                 }
-                                overlay::reminimize(&hidden);
                             }
+                            // macOS grabs live, after this: cut Preview and
+                            // Editor out of it until the screenshot is saved.
+                            #[cfg(target_os = "macos")]
+                            if screenshot {
+                                platform::hide_windows_from_capture();
+                            }
+                            #[cfg(not(any(windows, target_os = "macos")))]
+                            let _ = screenshot;
                             // Both grab monitor pixels, not the window, so a
                             // panel over the target would land in the shot.
                             hide_main_window();
@@ -372,6 +400,8 @@ fn main() -> anyhow::Result<()> {
                         controller.update(cx, |controller, cx| {
                             controller.finish_screenshot(result, copied, cx)
                         });
+                        #[cfg(target_os = "macos")]
+                        platform::restore_windows_to_capture();
                         // Opening the overlay minimised the panel, and
                         // `activate_window` only raises and focuses - it cannot
                         // un-minimise. Without this the panel simply never came

@@ -278,6 +278,38 @@ pub fn exclude_from_capture(handle: isize) {
     window.setSharingType(NSWindowSharingType::None);
 }
 
+thread_local! {
+    /// Windows `hide_windows_from_capture` cut out, to put back afterwards.
+    static CUT_FROM_CAPTURE: std::cell::RefCell<Vec<(Retained<NSWindow>, NSWindowSharingType)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Cuts every visible RapidCap window - Preview, Editor - out of screen
+/// grabs until [`restore_windows_to_capture`]. The live screenshot reads
+/// `kCGWindowListOptionAll`, which honours `NSWindowSharingNone`.
+pub fn hide_windows_from_capture() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let windows = NSApplication::sharedApplication(mtm).windows().to_vec();
+    CUT_FROM_CAPTURE.with_borrow_mut(|cut| {
+        for window in windows {
+            let sharing = window.sharingType();
+            if window.isVisible() && sharing != NSWindowSharingType::None {
+                window.setSharingType(NSWindowSharingType::None);
+                cut.push((window, sharing));
+            }
+        }
+    });
+}
+
+/// Undo [`hide_windows_from_capture`]; a no-op when nothing is cut out.
+pub fn restore_windows_to_capture() {
+    for (window, sharing) in CUT_FROM_CAPTURE.with_borrow_mut(std::mem::take) {
+        window.setSharingType(sharing);
+    }
+}
+
 /// Moves an arbitrary GPUI window, given the `NSView` GPUI handed out for it.
 ///
 /// The overlay uses this to cover one monitor exactly, in capture coordinates,
