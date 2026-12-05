@@ -35,11 +35,27 @@ pub fn trash_capture(path: &Path, cx: &mut App) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The canonical form of `path` when it exists, else its absolute form.
+/// The canonical form of `path`. A file already gone is resolved through
+/// its nearest existing folder, so it still matches the form it had before
+/// (macOS `/var` is `/private/var`, Windows temp may be an 8.3 short name).
 pub fn resolved(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path)
-        .or_else(|_| std::path::absolute(path))
-        .unwrap_or_else(|_| path.to_path_buf())
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut base = absolute.as_path();
+    let mut tail = Vec::new();
+    while let Some(parent) = base.parent() {
+        tail.push(base.file_name().unwrap_or_default());
+        base = parent;
+        if let Ok(canonical) = std::fs::canonicalize(base) {
+            return tail
+                .iter()
+                .rev()
+                .fold(canonical, |path, part| path.join(part));
+        }
+    }
+    absolute
 }
 
 /// Whether two paths name the same file. `trashed` is already resolved; the
