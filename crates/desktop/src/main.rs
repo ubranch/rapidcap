@@ -3,12 +3,16 @@
 mod controller;
 mod controls;
 mod editor;
+#[cfg(windows)]
+mod extract;
 mod gallery;
 mod i18n;
 mod icons;
 mod menu;
 mod motion;
 mod overlay;
+#[cfg(windows)]
+mod pin;
 mod platform;
 mod player;
 mod preview;
@@ -149,6 +153,8 @@ fn main() -> anyhow::Result<()> {
         editor::install(cx, &controller);
         let recording_stop = Arc::new(Mutex::new(None::<mpsc::Sender<RecordingControl>>));
         let recording_hud = Rc::new(RefCell::new(None));
+        // Bumped by every delayed-still countdown; see that arm.
+        let still_countdown = Rc::new(std::cell::Cell::new(0u64));
         let main_window =
             open_main_window(cx, controller.clone(), !silent).expect("open RapidCap main window");
         let recording_window = main_window;
@@ -183,6 +189,8 @@ fn main() -> anyhow::Result<()> {
                 | CaptureCommand::CaptureActiveWindow
                 | CaptureCommand::ToggleVideo
                 | CaptureCommand::ToggleGif
+                | CaptureCommand::CopyText
+                | CaptureCommand::Pin
                     if matches!(controller.read(cx).state(), CaptureState::Selecting(_)) =>
                 {
                     let _ = main_window.update(cx, |_view, window, _cx| {
@@ -261,6 +269,10 @@ fn main() -> anyhow::Result<()> {
                     });
                 }
                 CaptureCommand::Cancel => {
+                    // A cancelled still countdown never reaches the save that
+                    // puts Preview and Editor back into screen sharing.
+                    #[cfg(target_os = "macos")]
+                    platform::restore_windows_to_capture();
                     // Only a countdown or a selection ends here, never a
                     // take. After Start now the session may already be up:
                     // Discard throws it away instead of saving it.
@@ -475,6 +487,171 @@ fn main() -> anyhow::Result<()> {
                     })
                     .detach();
                 }
+                #[cfg(windows)]
+                CaptureState::Finalizing(kind @ (CaptureKind::Text | CaptureKind::Pin)) => {
+                    let (CaptureTarget::Region(region) | CaptureTarget::Window { region, .. }) = &target;
+                    let region = region.clone();
+                    // The clipboard as the user left it at mouse-up: a copy
+                    // made while OCR runs is theirs to keep.
+                    let since = rapidcap_capture::clipboard_sequence();
+                    let pin_path = match kind {
+                        CaptureKind::Pin => match pin::new_copy_path(cx) {
+                            Ok(path) => Some(path),
+                            Err(error) => {
+                                controller.update(cx, |controller, cx| {
+                                    controller.finish_quiet(Err(error.to_string()), cx)
+                                });
+                                show_main_window();
+                                return;
+                            }
+                        },
+                        _ => None,
+                    };
+                    let task = cx.background_executor().spawn(async move {
+                        let frame = match take_frozen_crop(&target) {
+                            Some(frame) => frame,
+                            None => {
+                                std::thread::sleep(Duration::from_millis(40));
+                                capture_screenshot(&target).map_err(|error| error.to_string())?
+                            }
+                        };
+                        let Some(path) = pin_path else {
+                            return extract::copy_text(&frame, since).map(Extracted::Text);
+                        };
+                        image::save_buffer(
+                            &path,
+                            &frame.rgba,
+                            frame.width,
+                            frame.height,
+                            image::ColorType::Rgba8,
+                        )
+                        .map_err(|error| error.to_string())?;
+                        Ok(Extracted::Pin(path, frame.width, frame.height))
+                    });
+                    cx.spawn(async move |cx| {
+                        let result = task.await;
+                        cx.update(|cx| {
+                            // The overlay minimised the panel. Restore it before
+                            // a pin opens, so the pin ends up with the focus.
+                            show_main_window();
+                            let result = match result {
+                                Ok(Extracted::Text(copied)) => {
+                                    extract::announce(cx, &copied);
+                                    Ok(())
+                                }
+                                Ok(Extracted::Pin(path, width, height)) => {
+                                    pin::open_pin(cx, path, width, height, Some(&region))
+                                        .map_err(|error| error.to_string())
+                                }
+                                Err(error) => Err(error),
+                            };
+                            controller.update(cx, |controller, cx| {
+                                controller.finish_quiet(result, cx)
+                            });
+                        });
+                    })
+                    .detach();
+                }
+                // The GPUI macOS build has no OCR or pin window; the Mac app
+                // does both natively.
+                #[cfg(not(windows))]
+                CaptureState::Finalizing(CaptureKind::Text | CaptureKind::Pin) => {
+                    controller.update(cx, |controller, cx| {
+                        controller.finish_quiet(Err("not available in this build".into()), cx)
+                    });
+                    show_main_window();
+                }
+                // A delayed still: the same HUD countdown as video, then the
+                // normal screenshot path on a fresh grab.
+                CaptureState::Countdown(
+                    kind @ (CaptureKind::RegionScreenshot | CaptureKind::ActiveWindowScreenshot),
+                    seconds,
+                ) => {
+                    // The frame frozen before the overlay is the moment the user
+                    // asked to wait past.
+                    rapidcap_capture::release_frozen();
+                    hide_recording_frame();
+                    close_recording_hud(&mut recording_hud.borrow_mut(), cx);
+                    match &target {
+                        CaptureTarget::Region(region) | CaptureTarget::Window { region, .. } => {
+                            show_recording_frame(region, theme::FRAME)
+                        }
+                    }
+                    match open_recording_hud(cx, controller.clone(), target.clone()) {
+                        Ok(handle) => *recording_hud.borrow_mut() = Some(handle),
+                        Err(error) => {
+                            tracing::error!(%error, "open countdown HUD");
+                            hide_recording_frame();
+                            let _ = controller.update(cx, |controller, cx| {
+                                controller.dispatch(CaptureCommand::Cancel, cx)
+                            });
+                            return;
+                        }
+                    }
+                    cx.activate(true);
+                    // This countdown's ticket. A later one bumps it, so a stale
+                    // worker cannot close the new HUD, take its sender or shoot.
+                    let ticket = still_countdown.get() + 1;
+                    still_countdown.set(ticket);
+                    let (stop_sender, stop_receiver) = mpsc::channel();
+                    *recording_stop.lock().unwrap() = Some(stop_sender);
+                    let wait = cx.background_executor().spawn(async move {
+                        matches!(
+                            stop_receiver.recv_timeout(Duration::from_secs(u64::from(seconds))),
+                            Ok(RecordingControl::StartNow) | Err(mpsc::RecvTimeoutError::Timeout)
+                        )
+                    });
+                    let recording_stop = recording_stop.clone();
+                    let recording_hud = recording_hud.clone();
+                    let still_countdown = still_countdown.clone();
+                    cx.spawn(async move |cx| {
+                        if !wait.await {
+                            return;
+                        }
+                        cx.update(|cx| {
+                            let current = still_countdown.get() == ticket
+                                && matches!(
+                                    controller.read(cx).state(),
+                                    CaptureState::Countdown(active, _) if *active == kind
+                                );
+                            if !current {
+                                return;
+                            }
+                            recording_stop.lock().unwrap().take();
+                            hide_recording_frame();
+                            close_recording_hud(&mut recording_hud.borrow_mut(), cx);
+                            // Grab now, the way the pointer commands do: with every
+                            // RapidCap window hidden, across every monitor the
+                            // selection spans.
+                            #[cfg(windows)]
+                            {
+                                let (CaptureTarget::Region(region)
+                                | CaptureTarget::Window { region, .. }) = &target;
+                                let hidden = overlay::hide_for_freeze(cx);
+                                let grabbed = rapidcap_capture::freeze_screen(region);
+                                overlay::reminimize(&hidden);
+                                match grabbed {
+                                    Ok(screen) => rapidcap_capture::hold_frozen(Arc::new(screen)),
+                                    // A live grab now would see the windows just
+                                    // shown again, or miss a monitor: fail instead.
+                                    Err(error) => {
+                                        tracing::error!(%error, "delayed still grab");
+                                        controller.update(cx, |controller, cx| {
+                                            controller.finish_quiet(Err(error.to_string()), cx)
+                                        });
+                                        show_main_window();
+                                        return;
+                                    }
+                                }
+                            }
+                            controller.update(cx, |controller, cx| {
+                                controller.begin_still(kind, cx);
+                                cx.emit(target);
+                            });
+                        });
+                    })
+                    .detach();
+                }
                 CaptureState::Countdown(kind @ (CaptureKind::Video | CaptureKind::Gif), seconds) => {
                     // Read now, not when the take ends: the pair has to be
                     // symmetric even if the setting is flipped mid-recording.
@@ -602,6 +779,8 @@ fn main() -> anyhow::Result<()> {
         platform::apply_saved_shortcuts(&controller.read(cx).settings().shortcuts);
         #[cfg(windows)]
         toast::install(cx, controller.clone());
+        #[cfg(windows)]
+        pin::install(cx, controller.read(cx).paths().temp_dir.clone());
         let runtime = match PlatformRuntime::start() {
             Ok(runtime) => runtime,
             Err(error) => {
@@ -754,6 +933,13 @@ fn prune_logs(directory: &Path, keep: usize) -> std::io::Result<()> {
         fs::remove_file(entry.path())?;
     }
     Ok(())
+}
+
+/// What a Copy text or Pin capture produced off the UI thread.
+#[cfg(windows)]
+enum Extracted {
+    Text(extract::Copied),
+    Pin(std::path::PathBuf, u32, u32),
 }
 
 #[cfg(test)]

@@ -15,8 +15,8 @@ mod windows;
 pub use macos::{write_clipboard, write_clipboard_file, write_clipboard_text};
 #[cfg(windows)]
 pub use windows::{
-    add_clipboard_file, write_clipboard, write_clipboard_file, write_clipboard_image,
-    write_clipboard_text,
+    add_clipboard_file, clipboard_sequence, write_clipboard, write_clipboard_file,
+    write_clipboard_image, write_clipboard_text, write_clipboard_text_if,
 };
 
 /// macOS keeps the one write after the save: no early image-only write, so

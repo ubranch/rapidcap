@@ -58,6 +58,28 @@ struct FrozenDisplay: @unchecked Sendable {
 
     /// Makes this still the source of the next screenshot and returns the
     /// pick that cuts `local` out of it, in its own pixels.
+    /// `local` as a picture of its own. Not `CGImage.cropping` alone: that
+    /// keeps the whole display's bytes alive for as long as the cut lives.
+    func cut(_ local: PixelRect) -> CGImage? {
+        guard let crop = image.cropping(to: CGRect(x: Int(local.x), y: Int(local.y),
+                                                   width: Int(local.width), height: Int(local.height))),
+              let space = crop.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: crop.width, height: crop.height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: space,
+                                      bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue
+                                          | CGImageAlphaInfo.premultipliedFirst.rawValue)
+        else { return nil }
+        context.draw(crop, in: CGRect(x: 0, y: 0, width: crop.width, height: crop.height))
+        return context.makeImage()
+    }
+
+    /// The pick for `local` without handing the still to the core: what
+    /// Copy text and Pin use, and what a delayed shot remembers.
+    func pick(_ local: PixelRect, processName: String?, withImage: Bool) -> Pick {
+        Pick(points: points(local), processName: processName, display: displayID, local: local,
+             image: withImage ? cut(local) : nil)
+    }
+
     func hold(_ local: PixelRect, processName: String?) -> Pick {
         Core.holdFrozen(self)
         return Pick(points: points(local), processName: processName, exact: corePixels(local),
@@ -138,5 +160,23 @@ func sampleHex(_ bytes: [UInt8], stride: Int, width: Int, height: Int, x: Int, y
 extension NSScreen {
     var displayID: CGDirectDisplayID? {
         (deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+    }
+}
+
+extension FrozenDisplay {
+    /// `points` as the screen shows them now, cut from a fresh still: the
+    /// source of a delayed Copy text or Pin. RapidCap's own windows stay out,
+    /// as they do of every still. Also the display's scale, so a pin shows
+    /// the pixels at 1:1.
+    @MainActor
+    static func live(_ points: CGRect) async -> (image: CGImage, scale: CGFloat)? {
+        let centre = CGPoint(x: points.midX, y: points.midY)
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(centre) }),
+              let id = screen.displayID,
+              let still = await grab([screen])[id],
+              let local = still.localPixels(points),
+              let cut = still.cut(local)
+        else { return nil }
+        return (cut, still.scale)
     }
 }

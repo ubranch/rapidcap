@@ -104,6 +104,11 @@ struct SettingsView: View {
                                             selection: bind(\.countdown_seconds))
                         }
                         divider
+                        row(String(localized: "Screenshot delay"), String(localized: "Before a screenshot, Copy text or Pin")) {
+                            LiquidSegmented(options: [(0, String(localized: "Off")), (3, "3s"), (5, "5s"), (10, "10s")],
+                                            selection: bind(\.screenshot.countdown_seconds))
+                        }
+                        divider
                         row(String(localized: "Hide panel while capturing"),
                             String(localized: "It never lands in a recording either way")) {
                             Toggle("", isOn: bind(\.hide_panel_while_capturing)).toggleStyle(.switch)

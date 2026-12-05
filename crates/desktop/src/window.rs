@@ -2163,6 +2163,8 @@ fn kind_noun(kind: CaptureKind) -> &'static str {
         CaptureKind::Gif => "GIF",
         CaptureKind::RegionScreenshot => t("Region"),
         CaptureKind::ActiveWindowScreenshot => t("Window"),
+        CaptureKind::Text => t("Text"),
+        CaptureKind::Pin => t("Pin"),
     }
 }
 

@@ -298,7 +298,10 @@ impl RegionOverlay {
         if let Some(frozen) = &self.frozen
             && matches!(
                 self.kind,
-                CaptureKind::RegionScreenshot | CaptureKind::ActiveWindowScreenshot
+                CaptureKind::RegionScreenshot
+                    | CaptureKind::ActiveWindowScreenshot
+                    | CaptureKind::Text
+                    | CaptureKind::Pin
             )
         {
             hold_frozen(frozen.screen.clone());
@@ -1138,12 +1141,9 @@ impl RecordingHud {
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
-        let command = match self.controller.read(cx).state() {
-            CaptureState::Countdown(CaptureKind::Video, _)
-            | CaptureState::Recording(CaptureKind::Video)
-            | CaptureState::Paused(CaptureKind::Video) => CaptureCommand::ToggleVideo,
-            _ => CaptureCommand::ToggleGif,
-        };
+        // The controller resolves Stop to the running kind, or Cancel for a
+        // delayed still.
+        let command = CaptureCommand::Stop;
         let _ = self
             .controller
             .update(cx, |controller, cx| controller.dispatch(command, cx));
@@ -1425,6 +1425,8 @@ fn kind_noun(kind: CaptureKind) -> &'static str {
         CaptureKind::Gif => "GIF",
         CaptureKind::RegionScreenshot => t("region"),
         CaptureKind::ActiveWindowScreenshot => t("window"),
+        CaptureKind::Text => t("text"),
+        CaptureKind::Pin => t("pin"),
     }
 }
 
@@ -1435,6 +1437,8 @@ fn kind_title(kind: CaptureKind) -> &'static str {
         CaptureKind::Gif => "GIF",
         CaptureKind::RegionScreenshot => t("Region"),
         CaptureKind::ActiveWindowScreenshot => t("Window"),
+        CaptureKind::Text => t("Text"),
+        CaptureKind::Pin => t("Pin"),
     }
 }
 

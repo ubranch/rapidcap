@@ -16,6 +16,8 @@ serde_json.workspace = true
 # through GPUI's SVG stack.
 tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"] }
 ttf-parser = "0.25.1"
+# QR decode for Copy text; pure Rust, no image coupling.
+rqrr = { version = "0.10", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics.workspace = true
@@ -25,8 +27,9 @@ objc2-app-kit.workspace = true
 objc2-foundation.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_System_IO", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
+windows = { workspace = true, features = ["Win32_System_IO", "Media_Ocr", "Graphics_Imaging", "Globalization", "Storage_Streams", "Foundation_Collections", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
 windows-capture.workspace = true
 
 [dev-dependencies]
+qrcode = { version = "0.14", default-features = false }
 tempfile = "3.23.0"

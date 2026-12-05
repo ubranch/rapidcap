@@ -127,6 +127,9 @@ const SCREENSHOT_AFTER: [(ScreenshotAfter, &str); 3] = [
     (ScreenshotAfter::CopyAndEdit, "Copy and edit"),
 ];
 
+/// Delay before a screenshot is taken, in seconds; 0 is instant.
+const SCREENSHOT_DELAY: [u8; 4] = [0, 3, 5, 10];
+
 /// Every select on the screen.
 ///
 /// One enum rather than five little widgets, because the difference between
@@ -142,6 +145,7 @@ pub enum Select {
     AudioBitrate,
     JpegThreshold,
     ScreenshotAfter,
+    ScreenshotDelay,
 }
 
 impl Select {
@@ -155,6 +159,7 @@ impl Select {
             Self::AudioBitrate => "settings-audio-bitrate",
             Self::JpegThreshold => "settings-jpeg-threshold",
             Self::ScreenshotAfter => "settings-screenshot-after",
+            Self::ScreenshotDelay => "settings-screenshot-delay",
         }
     }
 
@@ -171,6 +176,7 @@ impl Select {
             Self::AudioBitrate => "settings-audio-bitrate-row",
             Self::JpegThreshold => "settings-jpeg-threshold-row",
             Self::ScreenshotAfter => "settings-screenshot-after-row",
+            Self::ScreenshotDelay => "settings-screenshot-delay-row",
         }
     }
 
@@ -187,6 +193,7 @@ impl Select {
             Self::AudioBitrate => "settings-audio-bitrate-menu",
             Self::JpegThreshold => "settings-jpeg-threshold-menu",
             Self::ScreenshotAfter => "settings-screenshot-after-menu",
+            Self::ScreenshotDelay => "settings-screenshot-delay-menu",
         }
     }
 
@@ -200,6 +207,7 @@ impl Select {
             Self::AudioBitrate => t("Audio bitrate"),
             Self::JpegThreshold => t("Save as JPEG above"),
             Self::ScreenshotAfter => t("After a screenshot"),
+            Self::ScreenshotDelay => t("Screenshot delay"),
         }
     }
 
@@ -212,9 +220,11 @@ impl Select {
             Self::VideoFps | Self::GifFps => t("Frame rate"),
             Self::Quality => t("Quality"),
             Self::AudioBitrate => t("Bitrate"),
-            Self::GifDither | Self::GifPalette | Self::JpegThreshold | Self::ScreenshotAfter => {
-                self.label()
-            }
+            Self::GifDither
+            | Self::GifPalette
+            | Self::JpegThreshold
+            | Self::ScreenshotAfter
+            | Self::ScreenshotDelay => self.label(),
         }
     }
 
@@ -229,6 +239,7 @@ impl Select {
             Self::AudioBitrate => AUDIO_BITRATE.len(),
             Self::JpegThreshold => JPEG_THRESHOLD.len(),
             Self::ScreenshotAfter => SCREENSHOT_AFTER.len(),
+            Self::ScreenshotDelay => SCREENSHOT_DELAY.len(),
         }
     }
 
@@ -257,6 +268,9 @@ impl Select {
             Self::ScreenshotAfter => SCREENSHOT_AFTER
                 .iter()
                 .position(|(after, _)| *after == settings.screenshot.after),
+            Self::ScreenshotDelay => SCREENSHOT_DELAY
+                .iter()
+                .position(|seconds| *seconds == settings.screenshot.countdown_seconds),
         }
     }
 
@@ -271,6 +285,7 @@ impl Select {
             Self::AudioBitrate => format!("{} kbps", AUDIO_BITRATE[index] / 1_000).into(),
             Self::JpegThreshold => megabytes(JPEG_THRESHOLD[index]).into(),
             Self::ScreenshotAfter => t(SCREENSHOT_AFTER[index].1).into(),
+            Self::ScreenshotDelay => delay_name(SCREENSHOT_DELAY[index]).into(),
         }
     }
 
@@ -312,6 +327,7 @@ impl Select {
             Self::GifPalette => Some(t("One for the clip, or one per frame").into()),
             Self::AudioBitrate => Some(t("System audio in videos").into()),
             Self::JpegThreshold => Some(t("Large PNGs become JPEG").into()),
+            Self::ScreenshotDelay => Some(t("Countdown before the shot").into()),
             _ => None,
         }
     }
@@ -335,6 +351,7 @@ impl Select {
                 }
                 // Every variant is on the list, so this arm never runs.
                 Self::ScreenshotAfter => t("Copy").into(),
+                Self::ScreenshotDelay => delay_name(settings.screenshot.countdown_seconds).into(),
             },
         }
     }
@@ -372,7 +389,19 @@ impl Select {
                 settings.screenshot.png_to_jpeg_threshold_bytes = JPEG_THRESHOLD[index]
             }
             Self::ScreenshotAfter => settings.screenshot.after = SCREENSHOT_AFTER[index].0,
+            Self::ScreenshotDelay => {
+                settings.screenshot.countdown_seconds = SCREENSHOT_DELAY[index]
+            }
         }
+    }
+}
+
+/// "Off" or "5 s".
+fn delay_name(seconds: u8) -> String {
+    if seconds == 0 {
+        t("Off").to_string()
+    } else {
+        format!("{seconds} s")
     }
 }
 
@@ -954,6 +983,8 @@ const fn field_id(command: CaptureCommand) -> &'static str {
         CaptureCommand::Restart => "hotkey-restart-field",
         CaptureCommand::Discard => "hotkey-discard-field",
         CaptureCommand::Stop => "hotkey-stop-field",
+        CaptureCommand::CopyText => "hotkey-copy-text-field",
+        CaptureCommand::Pin => "hotkey-pin-field",
     }
 }
 
@@ -977,6 +1008,8 @@ pub(crate) fn command_name(command: CaptureCommand) -> &'static str {
         CaptureCommand::Restart => t("Restart recording"),
         CaptureCommand::Discard => t("Delete recording"),
         CaptureCommand::Stop => t("Stop recording"),
+        CaptureCommand::CopyText => t("Copy text"),
+        CaptureCommand::Pin => t("Pin to screen"),
     }
 }
 
@@ -998,6 +1031,8 @@ pub(crate) fn command_description(command: CaptureCommand) -> &'static str {
         CaptureCommand::Stop => t("Save the recording. Cancels a countdown."),
         CaptureCommand::Discard => t("Discard the take without saving it."),
         CaptureCommand::Cancel => t("Close the capture without saving."),
+        CaptureCommand::CopyText => t("Drag over text or a QR code to copy it."),
+        CaptureCommand::Pin => t("Drag over an area to pin it above other windows."),
     }
 }
 
@@ -1016,6 +1051,8 @@ const fn command_id(command: CaptureCommand) -> &'static str {
         CaptureCommand::Restart => "hotkey-restart",
         CaptureCommand::Discard => "hotkey-discard",
         CaptureCommand::Stop => "hotkey-stop",
+        CaptureCommand::CopyText => "hotkey-copy-text",
+        CaptureCommand::Pin => "hotkey-pin",
     }
 }
 
@@ -1293,6 +1330,7 @@ impl SettingsView {
             .into_any_element(),
         );
         rows.push(self.select_row(Select::ScreenshotAfter, cx));
+        rows.push(self.select_row(Select::ScreenshotDelay, cx));
         rows
     }
 
@@ -1435,6 +1473,7 @@ mod tests {
             Select::GifDither,
             Select::AudioBitrate,
             Select::JpegThreshold,
+            Select::ScreenshotDelay,
             Select::ScreenshotAfter,
         ] {
             assert!(

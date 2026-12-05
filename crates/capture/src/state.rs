@@ -25,6 +25,10 @@ pub enum CaptureCommand {
     Discard,
     /// Finish whatever recording is running; cancels a countdown.
     Stop,
+    /// Pick a region and put its text (or QR payload) on the clipboard.
+    CopyText,
+    /// Pick a region and pin it on screen in an always-on-top window.
+    Pin,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -33,6 +37,10 @@ pub enum CaptureKind {
     ActiveWindowScreenshot,
     Video,
     Gif,
+    /// A region read as text or QR; nothing is saved.
+    Text,
+    /// A region shown in a pin window; nothing is saved.
+    Pin,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

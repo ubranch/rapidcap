@@ -10,6 +10,10 @@ import SwiftUI
 
 enum CaptureKind: String {
     case region, window, video, gif, fullscreen, repeatRegion
+    /// Copy text: OCR (or a QR / barcode payload) of a region to the clipboard.
+    case text
+    /// Pin: a region shown in a floating window above everything.
+    case pin
 
     var noun: String {
         switch self {
@@ -18,6 +22,8 @@ enum CaptureKind: String {
         case .window: String(localized: "Window")
         case .video: String(localized: "Video")
         case .gif: String(localized: "GIF")
+        case .text: String(localized: "Text")
+        case .pin: String(localized: "Pin")
         }
     }
 
@@ -102,6 +108,8 @@ final class AppModel {
     @ObservationIgnored let overlay = OverlayController()
     @ObservationIgnored let hud = HudController()
     @ObservationIgnored let frame = FrameController()
+    @ObservationIgnored let toast = ToastController()
+    @ObservationIgnored let pins = PinController()
     @ObservationIgnored weak var panel: NSWindow?
 
     /// False when settings.json did not load: the model then runs on
@@ -306,8 +314,19 @@ final class AppModel {
                 guard case .finalizing(kind) = self.state else { return }
                 self.state = .idle
                 // No last region, or it no longer fits its display.
-                guard let pick else { return self.begin(.region) }
-                self.shoot(kind, pick)
+                guard var pick else { return self.begin(.region) }
+                if self.stillDelay(kind) > 0 {
+                    // The shot is taken live when the countdown ends, not
+                    // from the still that found the pick.
+                    Core.releaseFrozen()
+                    pick.image = nil
+                    // Exact pixels belong to the still's display scale; the
+                    // live shot reads `pixels` from the points instead.
+                    pick.exact = nil
+                    self.startCountdown(kind, pick)
+                } else {
+                    self.act(kind, pick)
+                }
             }
             return
         }
@@ -316,17 +335,21 @@ final class AppModel {
             panel.orderOut(nil)
             hidPanel = true
         }
-        overlay.open(pickWindow: kind == .window, holdsStill: !kind.isRecording) { [weak self] pick in
+        // A delayed still is taken live after the countdown, so nothing is
+        // held for it either.
+        let delayed = stillDelay(kind) > 0
+        overlay.open(pickWindow: kind == .window, holdsStill: !kind.isRecording && !delayed,
+                     cutOnly: kind == .text || kind == .pin) { [weak self] pick in
             guard let self else { return }
             guard let pick else {
                 self.state = .idle
                 self.restorePanel()
                 return
             }
-            if kind.isRecording {
+            if kind.isRecording || delayed {
                 self.startCountdown(kind, pick)
             } else {
-                self.shoot(kind, pick)
+                self.act(kind, pick)
             }
         }
     }
@@ -385,17 +408,60 @@ final class AppModel {
         }
     }
 
-    /// Enter or a click on the HUD during the countdown: record now.
+    /// Enter or a click on the HUD during the countdown: record or shoot now.
     func startNow() {
         guard case let .countdown(kind, remaining) = state, remaining > 0, let pick = countdownPick else { return }
         countdownTask?.cancel()
-        startRecording(kind, pick)
+        countdownDone(kind, pick)
+    }
+
+    /// The screenshot delay for a still; recordings have their own countdown.
+    private func stillDelay(_ kind: CaptureKind) -> Int {
+        kind.isRecording ? 0 : max(0, settings.screenshot.countdown_seconds)
+    }
+
+    private func countdownDone(_ kind: CaptureKind, _ pick: Pick) {
+        if kind.isRecording { return startRecording(kind, pick) }
+        Hotkeys.shared.holdCountdownKeys(nil)
+        countdownPick = nil
+        hud.close()
+        frame.close()
+        guard kind != .text, kind != .pin else {
+            state = .idle
+            return act(kind, pick)
+        }
+        // A fresh still of the display, the same as the overlay takes: it
+        // leaves RapidCap's own windows (preview, settings) out, where the
+        // core's live capture would photograph them.
+        state = .finalizing(kind)
+        Task { [weak self] in
+            let centre = CGPoint(x: pick.points.midX, y: pick.points.midY)
+            var held = pick
+            if let screen = NSScreen.screens.first(where: { $0.frame.contains(centre) }),
+               let id = screen.displayID,
+               let still = await FrozenDisplay.grab([screen])[id],
+               let local = still.localPixels(pick.points) {
+                held = still.hold(local, processName: pick.processName)
+            }
+            guard let self, case .finalizing(kind) = self.state else { return Core.releaseFrozen() }
+            self.state = .idle
+            self.shoot(kind, held)
+        }
+    }
+
+    /// What a picked still turns into.
+    private func act(_ kind: CaptureKind, _ pick: Pick) {
+        switch kind {
+        case .text: extractText(pick)
+        case .pin: pinPick(pick)
+        default: shoot(kind, pick)
+        }
     }
 
     private func startCountdown(_ kind: CaptureKind, _ pick: Pick) {
         frame.show(around: pick.points, model: self)
         hud.show(model: self, near: pick.points)
-        let seconds = settings.countdown_seconds
+        let seconds = kind.isRecording ? settings.countdown_seconds : stillDelay(kind)
         countdownPick = pick
         if seconds > 0 {
             // In countdown before the keys are taken, so a cancel that comes
@@ -414,7 +480,7 @@ final class AppModel {
                 try? await Task.sleep(for: .seconds(1))
                 if Task.isCancelled { return }
             }
-            self?.startRecording(kind, pick)
+            self?.countdownDone(kind, pick)
         }
     }
 
@@ -580,7 +646,7 @@ final class AppModel {
 
     /// Bring back the panel only if the capture hid it. A capture started from
     /// a hotkey or the menu bar with the panel closed leaves it closed.
-    private func restorePanel() {
+    func restorePanel() {
         guard hidPanel else { return }
         hidPanel = false
         panel?.orderFront(nil)

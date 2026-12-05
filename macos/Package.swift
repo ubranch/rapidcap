@@ -23,7 +23,16 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("QuickLookThumbnailing"),
                 .linkedFramework("ScreenCaptureKit"),
+                .linkedFramework("Vision"),
             ]
+        ),
+        // Pure logic only (line joining, QR decode); `swift test` with the
+        // same -L to the core library as the build.
+        .testTarget(
+            name: "RapidCapTests",
+            dependencies: ["RapidCap"],
+            path: "Tests/RapidCapTests",
+            swiftSettings: [.swiftLanguageMode(.v5)]
         ),
     ]
 )

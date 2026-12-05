@@ -149,3 +149,23 @@
 "the sound track could not be written" = "ovoz yo'lagini yozib bo'lmadi";
 "Open with default app" = "Standart ilovada ochish";
 "This file cannot be shown" = "Bu faylni ko'rsatib bo'lmaydi";
+
+/* Shottr phase 2: Copy text, QR, Pin, screenshot delay */
+"Text" = "Matn";
+"Pin" = "Qadash";
+"Copy text" = "Matnni nusxalash";
+"Pin to screen" = "Ekranga qadash";
+"Screenshot delay" = "Skrinshot kechikishi";
+"Before a screenshot, Copy text or Pin" = "Skrinshot, matnni nusxalash yoki qadashdan oldin";
+"QR copied" = "QR nusxalandi";
+"Barcode copied" = "Shtrix-kod nusxalandi";
+"Text copied (%lld lines)" = "Matn nusxalandi (%lld qator)";
+"No text found" = "Matn topilmadi";
+"Text not read: %@" = "Matn o'qilmadi: %@";
+"Not copied: the clipboard refused it" = "Nusxalanmadi: clipboard qabul qilmadi";
+"the screen could not be read" = "ekranni o'qib bo'lmadi";
+"the picture could not be read" = "rasmni o'qib bo'lmadi";
+"Not pinned: the screen could not be read" = "Qadalmadi: ekranni o'qib bo'lmadi";
+"Not pinned: the picture could not be read" = "Qadalmadi: rasmni o'qib bo'lmadi";
+"Save as…" = "Boshqacha saqlash…";
+"Not copied: the clipboard changed meanwhile" = "Nusxalanmadi: shu orada clipboard o'zgardi";

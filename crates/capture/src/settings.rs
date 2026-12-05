@@ -120,6 +120,7 @@ impl Default for Settings {
                 copy_to_clipboard: true,
                 after: ScreenshotAfter::Copy,
                 copy_on_esc: true,
+                countdown_seconds: 0,
             },
             video: VideoSettings {
                 fps: 30,
@@ -313,6 +314,10 @@ pub struct ScreenshotSettings {
     /// Absent reads as on.
     #[serde(default = "copy_to_clipboard_default")]
     pub copy_on_esc: bool,
+    /// Seconds between the pick and the grab: 0 (instant), 3, 5 or 10. Separate
+    /// from the recording countdown so the screenshot default stays instant.
+    #[serde(default)]
+    pub countdown_seconds: u8,
 }
 
 impl ScreenshotSettings {

@@ -91,6 +91,10 @@ struct PreviewRoot: View {
         HStack(spacing: 8) {
             IconButton(symbol: "doc.on.doc", help: String(localized: "Copy")) { _ = copy(url) }
             IconButton(symbol: "folder", help: String(localized: "Show in Finder")) { model.reveal(url) }
+            if isStill(url) {
+                IconButton(symbol: "text.viewfinder", help: String(localized: "Copy text")) { model.extractText(from: url) }
+                IconButton(symbol: "pin", help: String(localized: "Pin to screen")) { model.pin(url) }
+            }
             IconButton(symbol: "trash", help: String(localized: "Move to Trash")) {
                 // The gallery's delete: to the Trash, then let the gallery
                 // list the folder again.
@@ -106,6 +110,11 @@ struct PreviewRoot: View {
         .padding(.horizontal, 12)
         .frame(height: 44)
     }
+}
+
+/// A picture Copy text and Pin can read; not a video or an animated GIF.
+func isStill(_ url: URL) -> Bool {
+    ["png", "jpg", "jpeg"].contains(url.pathExtension.lowercased())
 }
 
 /// Clipboard copy of a capture: a still goes as PNG data and its file URL

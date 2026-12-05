@@ -422,6 +422,29 @@ const UZ: &[(&str, &str)] = &[
         "Yozuvni saqlamasdan tashlash.",
     ),
     ("Close the capture without saving.", "Saqlamasdan yopish."),
+    ("Copy text", "Matnni nusxalash"),
+    ("Pin to screen", "Ekranga qadash"),
+    (
+        "Drag over text or a QR code to copy it.",
+        "Matn yoki QR kod ustidan sudrang, u nusxalanadi.",
+    ),
+    (
+        "Drag over an area to pin it above other windows.",
+        "Hududni sudrang, u boshqa oynalar ustida qadaladi.",
+    ),
+    ("QR copied", "QR nusxalandi"),
+    ("Text copied ({n} lines)", "Matn nusxalandi ({n} qator)"),
+    ("No text found", "Matn topilmadi"),
+    ("Save as", "Boshqacha saqlash"),
+    ("Pin", "Qadash"),
+    ("text", "matn"),
+    ("pin", "qadash"),
+    ("Screenshot delay", "Skrinshot kechikishi"),
+    ("Countdown before the shot", "Suratdan oldin teskari sanoq"),
+    (
+        "Copy text failed: {error}",
+        "Matnni nusxalab bo'lmadi: {error}",
+    ),
 ];
 
 #[cfg(test)]
@@ -446,6 +469,8 @@ mod tests {
         include_str!("tray.rs"),
         include_str!("window.rs"),
         include_str!("editor.rs"),
+        include_str!("extract.rs"),
+        include_str!("pin.rs"),
     ];
 
     /// Every literal passed straight to `t(...)`.

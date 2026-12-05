@@ -18,6 +18,9 @@ struct Pick: Sendable {
     /// what Repeat area stores.
     var display: CGDirectDisplayID? = nil
     var local: PixelRect? = nil
+    /// The picked pixels themselves, cut from the still: what Copy text
+    /// reads and a pin shows. Nil when nothing was held (a delayed shot).
+    var image: CGImage? = nil
 
     var pixels: PixelRect {
         if let exact { return exact }
@@ -70,12 +73,16 @@ final class OverlayController {
     /// Whether the pick is a screenshot, cut from the still. A recording
     /// does not use it, so nothing is held for it.
     private var holdsStill = true
+    /// The still is cut for the pick (Copy text, Pin) but not held in the
+    /// core: nothing there would ever read it.
+    private var cutOnly = false
 
-    func open(pickWindow: Bool, holdsStill: Bool, done: @escaping (Pick?) -> Void) {
+    func open(pickWindow: Bool, holdsStill: Bool, cutOnly: Bool = false, done: @escaping (Pick?) -> Void) {
         close()
         generation += 1
         let mine = generation
         self.holdsStill = holdsStill
+        self.cutOnly = cutOnly
         self.pickWindow = pickWindow
         self.done = done
         dragStart = nil
@@ -142,10 +149,20 @@ final class OverlayController {
         // core captures live when the pick leaves it or nothing is held.
         Core.releaseFrozen()
         var pick = pick
-        if holdsStill, let picked = pick,
+        if let picked = pick,
            let still = display(at: CGPoint(x: picked.points.midX, y: picked.points.midY)),
            let local = still.localPixels(picked.points) {
-            pick = still.hold(local, processName: picked.processName)
+            if holdsStill, !cutOnly {
+                pick = still.hold(local, processName: picked.processName)
+            } else {
+                // Display and local pixels still go along, so Repeat last
+                // region remembers a delayed or recorded pick too; the pick's
+                // points stay as drawn, so the shot is the same.
+                var kept = still.pick(local, processName: picked.processName, withImage: holdsStill)
+                kept = Pick(points: picked.points, processName: picked.processName,
+                            display: kept.display, local: kept.local, image: kept.image)
+                pick = kept
+            }
         }
         close()
         done?(pick)

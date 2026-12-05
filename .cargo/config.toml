@@ -1,2 +1,4 @@
 [build]
-target-dir = "../../work/rapidcap-target"
+# Builds live on D: (C: is the small system drive). CI and macOS override this
+# with CARGO_TARGET_DIR or ask `cargo metadata` where it is.
+target-dir = "D:/build/rapidcap-target"

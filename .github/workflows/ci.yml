@@ -6,10 +6,9 @@ on:
   pull_request:
 
 env:
-  # `.cargo/config.toml` points target-dir at a sibling of the repo, which is
-  # outside the checkout on a runner. The env var wins over the config file, so
-  # this redirects CI builds back inside the workspace without the local dev
-  # setup having to change.
+  # `.cargo/config.toml` points target-dir at D: on the dev PC, which does not
+  # exist on a runner. The env var wins over the config file, so this keeps CI
+  # builds inside the workspace.
   CARGO_TARGET_DIR: target
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings

@@ -167,7 +167,7 @@ const MENU_STATE: &str = "state";
 /// A table rather than a `match`, because the lookup runs both ways: the menu
 /// builder needs an id for a command, and `MenuEvent` - a `'static` closure
 /// that never sees the app - needs the command back out of an id.
-const MENU_COMMANDS: [(&str, CaptureCommand); 12] = [
+const MENU_COMMANDS: [(&str, CaptureCommand); 14] = [
     ("capture-region", CaptureCommand::CaptureRegion),
     ("capture-window", CaptureCommand::CaptureActiveWindow),
     ("record-video", CaptureCommand::ToggleVideo),
@@ -183,6 +183,8 @@ const MENU_COMMANDS: [(&str, CaptureCommand); 12] = [
     ("restart-recording", CaptureCommand::Restart),
     ("discard-recording", CaptureCommand::Discard),
     ("stop-recording", CaptureCommand::Stop),
+    ("copy-text", CaptureCommand::CopyText),
+    ("pin-region", CaptureCommand::Pin),
 ];
 
 fn menu_id(command: CaptureCommand) -> &'static str {
@@ -282,9 +284,10 @@ pub fn shortcut_label(command: CaptureCommand) -> Option<String> {
 }
 
 /// How many commands carry a global shortcut. macOS has no pointer-window
-/// lookup, so it binds no "window under pointer" chord.
+/// lookup, so it binds no "window under pointer" chord, and its GPUI build
+/// has no Copy text or Pin.
 #[cfg(not(target_os = "macos"))]
-pub const HOTKEY_COUNT: usize = 10;
+pub const HOTKEY_COUNT: usize = 12;
 #[cfg(target_os = "macos")]
 pub const HOTKEY_COUNT: usize = 9;
 
@@ -324,6 +327,10 @@ pub fn default_hotkey_specs() -> [HotkeySpec; HOTKEY_COUNT] {
         CaptureCommand::CaptureWindowUnderPointer,
         CaptureCommand::Restart,
         CaptureCommand::Stop,
+        #[cfg(not(target_os = "macos"))]
+        CaptureCommand::CopyText,
+        #[cfg(not(target_os = "macos"))]
+        CaptureCommand::Pin,
     ]
     .map(|command| match default_chords(command).first() {
         Some(&(modifiers, code)) => HotkeySpec::new(modifiers, code, command),
@@ -719,14 +726,20 @@ fn menu_actions(state: &CaptureState) -> Vec<MenuAction> {
     match state {
         // `dispatch` clears the error state before it reads the command, so a
         // failed capture offers everything an idle one does.
-        CaptureState::Idle | CaptureState::Error(_) => vec![
+        // Copy text and Pin are Windows-only here: the Mac app does both
+        // natively, and this GPUI build has no OCR or pin window.
+        CaptureState::Idle | CaptureState::Error(_) => Vec::from([
             MenuAction::new(CaptureCommand::CaptureRegion, t("Screenshot area")),
             MenuAction::new(CaptureCommand::CaptureActiveWindow, t("Screenshot window")),
             MenuAction::new(CaptureCommand::CaptureDisplay, t("Screenshot display")),
             MenuAction::new(CaptureCommand::RepeatArea, t("Repeat area")),
+            #[cfg(windows)]
+            MenuAction::new(CaptureCommand::CopyText, t("Copy text")),
+            #[cfg(windows)]
+            MenuAction::new(CaptureCommand::Pin, t("Pin to screen")),
             MenuAction::new(CaptureCommand::ToggleVideo, t("Record video")),
             MenuAction::new(CaptureCommand::ToggleGif, t("Record GIF")),
-        ],
+        ]),
         CaptureState::Recording(kind) => vec![
             MenuAction::stop(*kind),
             MenuAction::new(CaptureCommand::TogglePause, t("Pause")),

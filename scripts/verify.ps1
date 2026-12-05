@@ -2,7 +2,7 @@ param([switch]$AutomatedOnly)
 
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$target = Join-Path (Split-Path $repo -Parent | Split-Path -Parent) 'work\rapidcap-target'
+$target = 'D:\build\rapidcap-target'
 $env:CARGO_TARGET_DIR = $target
 
 function Run([string[]]$Arguments) {

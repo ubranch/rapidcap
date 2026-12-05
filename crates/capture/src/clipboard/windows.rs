@@ -16,8 +16,8 @@ use windows::{
         Foundation::{GlobalFree, HANDLE, HGLOBAL},
         System::{
             DataExchange::{
-                CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
-                RegisterClipboardFormatW, SetClipboardData,
+                CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+                OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
             },
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
             Ole::{CF_DIBV5, CF_HDROP, CF_UNICODETEXT},
@@ -114,21 +114,33 @@ fn clipboard_token(marker: u32) -> Option<u64> {
     Some(u64::from_le_bytes(bytes))
 }
 
+/// The clipboard's change counter: a different value later means someone
+/// else copied in between.
+pub fn clipboard_sequence() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
 /// Plain text, nothing else.
 ///
 /// No `CF_HDROP` and no Preferred DropEffect: there is no file here, and a drop
 /// effect on a text-only clipboard tells Explorer to expect one.
 pub fn write_clipboard_text(text: &str) -> Result<(), ClipboardError> {
+    publish(text_formats(text)?, None).map(drop)
+}
+
+/// Plain text, but only if the clipboard sequence is still `since` once the
+/// clipboard is ours. `Ok(false)`: someone copied in between, left alone.
+pub fn write_clipboard_text_if(text: &str, since: u32) -> Result<bool, ClipboardError> {
+    publish_guarded(text_formats(text)?, None, Some(since))
+}
+
+fn text_formats(text: &str) -> Result<Vec<(u32, GlobalBlock)>, ClipboardError> {
     let bytes: Vec<u8> = text
         .encode_utf16()
         .chain([0])
         .flat_map(u16::to_le_bytes)
         .collect();
-    publish(
-        vec![(CF_UNICODETEXT.0 as u32, GlobalBlock::new(&bytes)?)],
-        None,
-    )
-    .map(drop)
+    Ok(vec![(CF_UNICODETEXT.0 as u32, GlobalBlock::new(&bytes)?)])
 }
 
 fn write_formats(
@@ -167,9 +179,16 @@ fn write_formats(
 ///
 /// With `only_if`, nothing is written unless the clipboard still holds that
 /// RapidCap token once the clipboard is ours; `Ok(false)` reports that.
-fn publish(
+fn publish(formats: Vec<(u32, GlobalBlock)>, only_if: Option<u64>) -> Result<bool, ClipboardError> {
+    publish_guarded(formats, only_if, None)
+}
+
+/// [`publish`], plus `only_if_sequence`: checked with the clipboard open, so
+/// no copy can land between the check and `EmptyClipboard`.
+fn publish_guarded(
     mut formats: Vec<(u32, GlobalBlock)>,
     only_if: Option<u64>,
+    only_if_sequence: Option<u32>,
 ) -> Result<bool, ClipboardError> {
     let marker = only_if.map(|_| marker_format()).transpose()?;
     let mut opened = false;
@@ -187,6 +206,9 @@ fn publish(
     if let (Some(token), Some(marker)) = (only_if, marker)
         && clipboard_token(marker) != Some(token)
     {
+        return Ok(false);
+    }
+    if only_if_sequence.is_some_and(|since| clipboard_sequence() != since) {
         return Ok(false);
     }
     unsafe { EmptyClipboard() }.map_err(win_error)?;

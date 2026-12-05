@@ -97,6 +97,13 @@ impl AppController {
             CaptureState::Selecting(kind @ (CaptureKind::Video | CaptureKind::Gif)) => {
                 self.state = CaptureState::Countdown(kind, self.settings.countdown_seconds);
             }
+            // A delayed still waits the same way; Off keeps the instant grab.
+            CaptureState::Selecting(
+                kind @ (CaptureKind::RegionScreenshot | CaptureKind::ActiveWindowScreenshot),
+            ) if self.settings.screenshot.countdown_seconds > 0 => {
+                self.state =
+                    CaptureState::Countdown(kind, self.settings.screenshot.countdown_seconds);
+            }
             // The shot is handed off: Esc or a hotkey must not start a second
             // capture that the first `finish_screenshot` would reset to Idle.
             CaptureState::Selecting(kind) => self.state = CaptureState::Finalizing(kind),
@@ -117,6 +124,32 @@ impl AppController {
             cx.emit(CaptureEvent::StateChanged(self.state.clone()));
             cx.notify();
         }
+    }
+
+    /// A delayed still whose countdown ran out: the grab is under way.
+    pub fn begin_still(&mut self, kind: CaptureKind, cx: &mut Context<Self>) {
+        if matches!(self.state, CaptureState::Countdown(active, _) if active == kind) {
+            self.state = CaptureState::Finalizing(kind);
+            cx.emit(CaptureEvent::StateChanged(self.state.clone()));
+            cx.notify();
+        }
+    }
+
+    /// End of a Copy text or Pin capture, which saves no file.
+    pub fn finish_quiet(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
+        self.target = None;
+        match result {
+            Ok(()) => {
+                self.state = CaptureState::Idle;
+                self.error = None;
+                cx.emit(CaptureEvent::StateChanged(self.state.clone()));
+            }
+            Err(error) => {
+                tracing::error!(%error, "extract failed");
+                self.fail("Capture", error);
+            }
+        }
+        cx.notify();
     }
 
     /// `copied` says whether the file also reached the clipboard. The write
@@ -326,6 +359,8 @@ impl AppController {
                 | CaptureCommand::CaptureWindowUnderPointer
                 | CaptureCommand::ToggleVideo
                 | CaptureCommand::ToggleGif
+                | CaptureCommand::CopyText
+                | CaptureCommand::Pin
         ) {
             self.last_command = Some(command);
         }
@@ -337,6 +372,8 @@ impl AppController {
             CaptureCommand::CaptureActiveWindow | CaptureCommand::CaptureWindowUnderPointer => {
                 self.start(CaptureKind::ActiveWindowScreenshot)
             }
+            CaptureCommand::CopyText => self.start(CaptureKind::Text),
+            CaptureCommand::Pin => self.start(CaptureKind::Pin),
             CaptureCommand::ToggleVideo => self.toggle_recording(CaptureKind::Video),
             CaptureCommand::ToggleGif => self.toggle_recording(CaptureKind::Gif),
             CaptureCommand::TogglePause => self.toggle_pause(),
@@ -403,7 +440,9 @@ impl AppController {
     fn resolve(&self, command: CaptureCommand) -> CaptureCommand {
         let toggle = |kind| match kind {
             CaptureKind::Gif => CaptureCommand::ToggleGif,
-            _ => CaptureCommand::ToggleVideo,
+            CaptureKind::Video => CaptureCommand::ToggleVideo,
+            // A delayed still has nothing to save: ending its wait cancels it.
+            _ => CaptureCommand::Cancel,
         };
         match (command, &self.state) {
             (
@@ -616,6 +655,38 @@ mod tests {
         assert_eq!(
             controller.read_with(cx, |controller, _| controller.state().clone()),
             CaptureState::Countdown(CaptureKind::Video, 5)
+        );
+    }
+
+    #[gpui::test]
+    fn delayed_still_counts_down_and_stop_cancels(cx: &mut TestAppContext) {
+        let mut settings = Settings::default();
+        settings.screenshot.countdown_seconds = 3;
+        let controller = cx.new(|_| AppController::new(settings, paths()));
+        controller.update(cx, |controller, cx| {
+            controller
+                .dispatch(CaptureCommand::CaptureRegion, cx)
+                .unwrap();
+            controller.set_target(
+                rapidcap_capture::CaptureTarget::Region(rapidcap_capture::PhysicalRegion {
+                    x: 0,
+                    y: 0,
+                    width: 640,
+                    height: 480,
+                }),
+                cx,
+            );
+        });
+        assert_eq!(
+            controller.read_with(cx, |controller, _| controller.state().clone()),
+            CaptureState::Countdown(CaptureKind::RegionScreenshot, 3)
+        );
+        controller.update(cx, |controller, cx| {
+            controller.dispatch(CaptureCommand::Stop, cx).unwrap();
+        });
+        assert_eq!(
+            controller.read_with(cx, |controller, _| controller.state().clone()),
+            CaptureState::Idle
         );
     }
 

@@ -1143,6 +1143,7 @@ impl Render for PreviewView {
                                     },
                                 ))
                             })
+                            .children(extract_buttons(&view, self.kind))
                             .child(div().flex_1().min_w(theme::u(6.0)))
                             .child(icon_button(
                                 "preview-open",
@@ -1178,6 +1179,73 @@ fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Copy text and Pin, for stills. Windows only: the GPUI macOS build has no
+/// OCR backend or pin window (the Mac app does both natively).
+#[cfg(windows)]
+fn extract_buttons(view: &gpui::WeakEntity<PreviewView>, kind: Option<Kind>) -> Option<gpui::Div> {
+    if !matches!(kind, Some(Kind::Png | Kind::Jpg)) {
+        return None;
+    }
+    let text_view = view.clone();
+    let pin_view = view.clone();
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap(theme::u(theme::SPACE_8))
+            .child(
+                action_button("preview-copy-text", t("Copy text"), false).on_click(
+                    move |_, _, cx| {
+                        let Some(view) = text_view.upgrade() else {
+                            return;
+                        };
+                        let path = view.read(cx).path.clone();
+                        let since = rapidcap_capture::clipboard_sequence();
+                        let task = cx.background_executor().spawn(async move {
+                            crate::extract::copy_text_from_file(&path, since)
+                        });
+                        let weak = view.downgrade();
+                        cx.spawn(async move |cx| {
+                            let result = task.await;
+                            cx.update(|cx| match result {
+                                Ok(copied) => crate::extract::announce(cx, &copied),
+                                Err(error) => {
+                                    tracing::error!(%error, "copy text from preview");
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.copy_error = Some(
+                                            t("Copy text failed: {error}")
+                                                .replace("{error}", &error),
+                                        );
+                                        cx.notify();
+                                    });
+                                }
+                            });
+                        })
+                        .detach();
+                    },
+                ),
+            )
+            .child(
+                action_button("preview-pin", t("Pin"), false).on_click(move |_, _, cx| {
+                    if let Some(view) = pin_view.upgrade() {
+                        let path = view.read(cx).path.clone();
+                        if let Err(error) = crate::pin::pin_file(cx, &path) {
+                            tracing::error!(%error, "pin from preview");
+                        }
+                    }
+                }),
+            ),
+    )
+}
+
+#[cfg(not(windows))]
+fn extract_buttons(
+    _view: &gpui::WeakEntity<PreviewView>,
+    _kind: Option<Kind>,
+) -> Option<gpui::Div> {
+    None
 }
 
 #[cfg(test)]

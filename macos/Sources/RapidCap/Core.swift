@@ -13,6 +13,28 @@ struct ScreenshotSettings: Codable, Equatable {
     var copy_to_clipboard: Bool
     /// Esc in the preview copies the picture, then closes.
     var copy_on_esc: Bool
+    /// Delay before a still is taken: 0 (Off, instant), 3, 5 or 10. Apart
+    /// from the top-level `countdown_seconds`, which is for recordings only.
+    var countdown_seconds: Int = 0
+
+    init(png_to_jpeg_threshold_bytes: Int, jpeg_quality: Int, copy_to_clipboard: Bool, copy_on_esc: Bool,
+         countdown_seconds: Int = 0) {
+        self.png_to_jpeg_threshold_bytes = png_to_jpeg_threshold_bytes
+        self.jpeg_quality = jpeg_quality
+        self.copy_to_clipboard = copy_to_clipboard
+        self.copy_on_esc = copy_on_esc
+        self.countdown_seconds = countdown_seconds
+    }
+
+    /// A file from before the delay existed has no key for it: Off.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        png_to_jpeg_threshold_bytes = try container.decode(Int.self, forKey: .png_to_jpeg_threshold_bytes)
+        jpeg_quality = try container.decode(Int.self, forKey: .jpeg_quality)
+        copy_to_clipboard = try container.decode(Bool.self, forKey: .copy_to_clipboard)
+        copy_on_esc = try container.decode(Bool.self, forKey: .copy_on_esc)
+        countdown_seconds = try container.decodeIfPresent(Int.self, forKey: .countdown_seconds) ?? 0
+    }
 }
 
 /// The last region shot, for Repeat area: display-local device pixels on the

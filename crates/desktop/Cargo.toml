@@ -39,6 +39,8 @@ objc2-quartz-core.workspace = true
 # IMMDevice::Activate, for the preview's WASAPI sound, sits behind these two.
 windows = { workspace = true, features = [
   "Win32_System_Com_StructuredStorage",
+  # ProcessIdToSessionId, for the per-session pin folder.
+  "Win32_System_RemoteDesktop",
   "Win32_System_Variant",
 ] }
 

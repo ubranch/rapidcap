@@ -292,3 +292,136 @@ impl Render for Toast {
             )
     }
 }
+
+/// The toast for Copy text: no file, just what landed on the clipboard, and
+/// an Open button when the QR payload is a link.
+#[derive(Default)]
+struct MessageSlot(Option<WindowHandle<MessageToast>>);
+
+impl gpui::Global for MessageSlot {}
+
+const MESSAGE_HEIGHT: f32 = 56.0;
+
+pub fn show_message(cx: &mut App, title: String, url: Option<String>) -> anyhow::Result<()> {
+    close(cx);
+    close_message(cx);
+    let region = cx.try_global::<Slot>().and_then(|slot| slot.region.clone());
+    let (work, scale) =
+        work_area(region.as_ref()).ok_or_else(|| anyhow::anyhow!("no monitor for the toast"))?;
+    let width = theme::scaled(WIDTH) * scale;
+    let height = theme::scaled(MESSAGE_HEIGHT) * scale;
+    let margin = theme::scaled(MARGIN) * scale;
+    let x = work.x as f32 + work.width as f32 - width - margin;
+    let y = work.y as f32 + work.height as f32 - height - margin;
+    let handle = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(x / scale), px(y / scale)),
+                size: size(theme::u(WIDTH), theme::u(MESSAGE_HEIGHT)),
+            })),
+            titlebar: None,
+            focus: false,
+            show: true,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            window_background: WindowBackgroundAppearance::Transparent,
+            app_id: Some("com.inspire.rapidcap.toast".into()),
+            ..Default::default()
+        },
+        |_window, cx| cx.new(|cx| MessageToast::new(cx, title, url)),
+    )?;
+    if let Some(hwnd) = handle.update(cx, |_, window, _| hwnd(window))? {
+        set_no_activate(hwnd);
+        place_window(
+            hwnd,
+            x.round() as i32,
+            y.round() as i32,
+            width.round() as i32,
+            height.round() as i32,
+        );
+        exclude_from_capture(hwnd);
+    }
+    cx.set_global(MessageSlot(Some(handle)));
+    Ok(())
+}
+
+fn close_message(cx: &mut App) {
+    if let Some(handle) = cx.try_global::<MessageSlot>().and_then(|slot| slot.0) {
+        cx.set_global(MessageSlot(None));
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+    }
+}
+
+pub struct MessageToast {
+    title: SharedString,
+    url: Option<String>,
+    hovered: bool,
+    _timer: gpui::Task<()>,
+}
+
+impl MessageToast {
+    fn new(cx: &mut Context<Self>, title: String, url: Option<String>) -> Self {
+        let timer = cx.spawn(async move |this, cx| {
+            let mut left = LIFETIME;
+            while !left.is_zero() {
+                cx.background_executor().timer(TICK).await;
+                let Ok(hovered) = this.update(cx, |this, _| this.hovered) else {
+                    return;
+                };
+                if !hovered {
+                    left = left.saturating_sub(TICK);
+                }
+            }
+            cx.update(close_message);
+        });
+        Self {
+            title: title.into(),
+            url,
+            hovered: false,
+            _timer: timer,
+        }
+    }
+}
+
+impl Render for MessageToast {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("message-toast")
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(theme::u(PAD))
+            .px(theme::u(PAD * 2.0))
+            .rounded(theme::u(theme::RADIUS))
+            .bg(theme::bg_body())
+            .border(theme::u(theme::BORDER))
+            .border_color(theme::border_card())
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.hovered = *hovered;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(theme::u(theme::TEXT_SECONDARY))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_primary())
+                    .child(self.title.clone()),
+            )
+            .children(self.url.as_ref().map(|_| {
+                controls::action_button("message-toast-open", t("Open"), false).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(url) = &this.url {
+                            cx.open_url(url);
+                        }
+                        close_message(cx);
+                    }),
+                )
+            }))
+    }
+}

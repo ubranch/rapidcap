@@ -218,6 +218,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .pause: model.togglePause()
         case .fullscreen: model.trigger(.fullscreen)
         case .repeatRegion: model.trigger(.repeatRegion)
+        case .text: model.trigger(.text)
+        case .pin: model.trigger(.pin)
         }
     }
 
@@ -274,6 +276,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func menuGif() { model.trigger(.gif) }
     @objc private func menuFullscreen() { model.trigger(.fullscreen) }
     @objc private func menuRepeat() { model.trigger(.repeatRegion) }
+    @objc private func menuText() { model.trigger(.text) }
+    @objc private func menuPin() { model.trigger(.pin) }
     @objc private func menuShow() { show() }
     @objc private func menuGallery() { open(.gallery) }
     @objc private func menuFolder() { model.openOutput() }
@@ -306,6 +310,8 @@ extension AppDelegate: NSMenuDelegate {
         item(String(localized: "Capture window"), #selector(menuWindow), "macwindow", .window)
         item(String(localized: "Capture screen"), #selector(menuFullscreen), "display", .fullscreen)
         item(String(localized: "Repeat last region"), #selector(menuRepeat), "arrow.counterclockwise", .repeatRegion)
+        item(String(localized: "Copy text"), #selector(menuText), "text.viewfinder", .text)
+        item(String(localized: "Pin to screen"), #selector(menuPin), "pin", .pin)
         item(recordingVideo ? String(localized: "Stop recording") : String(localized: "Record video"),
              #selector(menuVideo), recordingVideo ? "stop.fill" : "video", .video)
         item(recordingGif ? String(localized: "Stop GIF") : String(localized: "Record GIF"), #selector(menuGif),

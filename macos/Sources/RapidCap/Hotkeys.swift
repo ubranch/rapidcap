@@ -11,7 +11,7 @@ import Carbon.HIToolbox
 import Observation
 
 enum HotkeyCommand: UInt32, CaseIterable {
-    case region = 1, window, video, gif, pause, fullscreen, repeatRegion
+    case region = 1, window, video, gif, pause, fullscreen, repeatRegion, text, pin
 
     var name: String {
         switch self {
@@ -22,6 +22,8 @@ enum HotkeyCommand: UInt32, CaseIterable {
         case .pause: String(localized: "Pause · resume")
         case .fullscreen: String(localized: "Capture screen")
         case .repeatRegion: String(localized: "Repeat last region")
+        case .text: String(localized: "Copy text")
+        case .pin: String(localized: "Pin to screen")
         }
     }
 
@@ -34,7 +36,7 @@ enum HotkeyCommand: UInt32, CaseIterable {
         case .video: Chord(keyCode: UInt32(kVK_ANSI_Q), modifiers: UInt32(optionKey), key: "Q")
         case .gif: Chord(keyCode: UInt32(kVK_ANSI_G), modifiers: UInt32(cmdKey | shiftKey), key: "G")
         case .pause: Chord(keyCode: UInt32(kVK_ANSI_P), modifiers: UInt32(cmdKey | shiftKey), key: "P")
-        case .fullscreen, .repeatRegion: nil
+        case .fullscreen, .repeatRegion, .text, .pin: nil
         }
     }
 }
