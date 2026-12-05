@@ -235,10 +235,6 @@ const UZ: &[(&str, &str)] = &[
     ("There is no undo", "Buni qaytarib bo'lmaydi"),
     ("Reset", "Tiklash"),
     ("Confirm reset", "Tiklashni tasdiqlash"),
-    (
-        "RapidCap {version} · settings schema v{schema}",
-        "RapidCap {version} · sozlamalar sxemasi v{schema}",
-    ),
     ("Video frame rate", "Video kadr tezligi"),
     ("Video quality", "Video sifati"),
     ("GIF frame rate", "GIF kadr tezligi"),
@@ -447,6 +443,21 @@ const UZ: &[(&str, &str)] = &[
     ("Pin", "Qadash"),
     ("text", "matn"),
     ("pin", "qadash"),
+    ("Measure", "O'lchash"),
+    ("measure", "o'lchash"),
+    (
+        "Measure distances between edges on the screen.",
+        "Ekrandagi chegaralar orasidagi masofani o'lchash.",
+    ),
+    (
+        "Hover to measure · drag for a box · Shift outer · C copy · Esc close",
+        "O'lchash uchun ustiga olib boring · quti uchun sudrang · Shift tashqi · C nusxa · Esc yopish",
+    ),
+    ("Show clicks", "Bosishlarni ko'rsatish"),
+    (
+        "Draw a ring at each mouse click while recording.",
+        "Yozish paytida har bir sichqon bosilishida halqa chizish.",
+    ),
     ("Screenshot delay", "Skrinshot kechikishi"),
     ("Countdown before the shot", "Suratdan oldin teskari sanoq"),
     (

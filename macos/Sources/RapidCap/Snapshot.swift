@@ -32,7 +32,8 @@ enum SelfTest {
             }
             // Video with system audio, paused once in the middle: the path a
             // real recording takes, sound muxed in at the end.
-            let sound = try? await SystemAudio.start(bitrate: 128_000, channels: 2)
+            let sound = try? await SystemAudio.start(bitrate: 128_000, channels: 2,
+                                                     systemAudio: true, microphone: nil)
             report["audio_started"] = sound == nil ? "no" : "yes"
             let started = await offMain { Result { try RecordingHandle(gif: false, rect: rect) } }
             switch started {
@@ -44,12 +45,12 @@ enum SelfTest {
                 _ = await offMain { Result { try handle.resume() } }
                 sound?.resume()
                 try? await Task.sleep(for: .seconds(2))
-                let track = try? await sound?.finish().get()
+                let track = try? await sound?.finish().audio?.get()
                 report["audio_seconds"] = track.map { String(format: "%.2f", $0.seconds) } ?? "none"
                 var saved = await offMain { Result { try handle.stop() } }
                 if case let .success(file) = saved, let track {
-                    let mixed = await offMain { Result { try Core.muxAudio(video: file.path, audio: track.url,
-                                                                           seconds: track.seconds) } }
+                    let mixed = await offMain { Result { try Core.muxAudio(video: file.path, audio: track,
+                                                                           mic: nil) } }
                     if case let .failure(problem) = mixed { saved = .failure(problem) }
                 }
                 report["video"] = describe(saved)

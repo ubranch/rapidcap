@@ -205,6 +205,14 @@ def main():
                 at(s[1], s[2]); user32.mouse_event(0x800, 0, 0, s[3] * 120, 0)
             elif op == "key":
                 key(s[1])
+            elif op == "hotkey":
+                # A global hotkey goes to whatever app is in front, which is
+                # the point: it tests RapidCap taking focus from another app.
+                # Only chords the app registers, so the other app gets nothing.
+                if "44" not in s[1].split("+") and "ctrl+alt+shift" not in s[1]:
+                    log.write(f"{i} {s} ABORT: not a RapidCap global chord\n")
+                    break
+                key(s[1])
             elif op == "wait":
                 time.sleep(s[1])
             elif op == "launch":

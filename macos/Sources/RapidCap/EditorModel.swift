@@ -188,19 +188,63 @@ extension Mark: Encodable {
     }
 }
 
-/// `rapidcap_capture::Beautify` with no backdrop: the editor here frames
-/// nothing, it only crops.
+/// The backdrop behind a framed picture: `rapidcap_capture::Backdrop`.
+enum EditorBackdrop: Hashable {
+    case none
+    /// Index into `EditorBackdrop.gradients`.
+    case gradient(Int)
+    case solid
+
+    /// Top-left to bottom-right stops: the core's `GRADIENTS`, in the same order.
+    static let gradients: [(RGB, RGB)] = [
+        (RGB(r: 0x4f, g: 0x46, b: 0xe5), RGB(r: 0xdb, g: 0x27, b: 0x77)),
+        (RGB(r: 0x0e, g: 0xa5, b: 0xe9), RGB(r: 0x25, g: 0x63, b: 0xeb)),
+        (RGB(r: 0x10, g: 0xb9, b: 0x81), RGB(r: 0x0d, g: 0x94, b: 0x88)),
+        (RGB(r: 0xf5, g: 0x9e, b: 0x0b), RGB(r: 0xef, g: 0x44, b: 0x44)),
+    ]
+    /// The core's `SOLID`.
+    static let solidColor = RGB(r: 0xe5, g: 0xe7, b: 0xeb)
+    static let all: [EditorBackdrop] = [.none] + gradients.indices.map { .gradient($0) } + [.solid]
+}
+
+/// The frame settings of `rapidcap_capture::Beautify`, with the Windows
+/// editor's defaults and limits.
+struct EditorFrame: Equatable {
+    static let paddingMax = 128
+    static let radiusMax = 32
+
+    var backdrop: EditorBackdrop = .none
+    var padding = 48
+    var radius = 12
+    var shadow = true
+
+    var framed: Bool { backdrop != .none }
+    /// As the core applies it: no backdrop, no frame.
+    var effectivePadding: Int { framed ? min(max(padding, 0), Self.paddingMax) : 0 }
+    var effectiveRadius: Int { min(max(radius, 0), Self.radiusMax) }
+}
+
+/// `rapidcap_capture::Beautify`: the frame plus the crop.
 struct EditorBeautify: Encodable {
+    var frame = EditorFrame()
     var crop: CGRect?
 
     private enum CodingKeys: String, CodingKey { case backdrop, padding, radius, shadow, crop }
+    private struct Kind: Encodable {
+        let kind: String
+        var index: Int?
+    }
 
     func encode(to encoder: Encoder) throws {
         var out = encoder.container(keyedBy: CodingKeys.self)
-        try out.encode(["kind": "none"], forKey: .backdrop)
-        try out.encode(48, forKey: .padding)
-        try out.encode(12, forKey: .radius)
-        try out.encode(true, forKey: .shadow)
+        switch frame.backdrop {
+        case .none: try out.encode(Kind(kind: "none"), forKey: .backdrop)
+        case .gradient(let index): try out.encode(Kind(kind: "gradient", index: index), forKey: .backdrop)
+        case .solid: try out.encode(Kind(kind: "solid"), forKey: .backdrop)
+        }
+        try out.encode(min(max(frame.padding, 0), EditorFrame.paddingMax), forKey: .padding)
+        try out.encode(frame.effectiveRadius, forKey: .radius)
+        try out.encode(frame.shadow, forKey: .shadow)
         if let crop {
             try out.encode([["x": crop.minX, "y": crop.minY], ["x": crop.maxX, "y": crop.maxY]], forKey: .crop)
         } else {
@@ -219,6 +263,8 @@ struct EditorDocument: Equatable {
     let imageSize: CGSize
     private(set) var marks: [Mark] = []
     private(set) var crop: CGRect?
+    /// Backdrop, padding, corners and shadow. Not in the undo history, as on Windows.
+    var frame = EditorFrame()
     var selected: Int?
     private var undoStack: [State] = []
     private var redoStack: [State] = []
@@ -299,7 +345,15 @@ struct EditorDocument: Equatable {
     }
 
     func beautifyJSON() throws -> String {
-        String(decoding: try JSONEncoder().encode(EditorBeautify(crop: crop)), as: UTF8.self)
+        String(decoding: try JSONEncoder().encode(EditorBeautify(frame: frame, crop: crop)), as: UTF8.self)
+    }
+
+    /// The picture as exported, in image pixels: the crop (or the whole
+    /// image) and, when framed, the padding around it.
+    var framedRect: CGRect {
+        let content = crop ?? CGRect(origin: .zero, size: imageSize)
+        let pad = Double(frame.effectivePadding)
+        return content.insetBy(dx: -pad, dy: -pad)
     }
 }
 

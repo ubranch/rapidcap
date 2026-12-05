@@ -75,6 +75,8 @@ struct Settings: Codable, Equatable {
     var gif: GifSettings
     var countdown_seconds: Int
     var hide_panel_while_capturing: Bool
+    /// Rings at each click while recording; absent in older files reads as off.
+    var show_clicks: Bool = false
     var last_region: LastRegion?
 
     // `microphone: null` has to be written out, not dropped: the Rust side
@@ -89,6 +91,7 @@ struct Settings: Codable, Equatable {
         try container.encode(gif, forKey: .gif)
         try container.encode(countdown_seconds, forKey: .countdown_seconds)
         try container.encode(hide_panel_while_capturing, forKey: .hide_panel_while_capturing)
+        try container.encode(show_clicks, forKey: .show_clicks)
         try container.encodeIfPresent(last_region, forKey: .last_region)
     }
 }
@@ -202,10 +205,39 @@ enum Core {
     }
 
     /// Put the system-audio track into a finished video, in place.
-    static func muxAudio(video: URL, audio: URL, seconds: Double) throws {
+    /// One recorded sound file and its length in seconds.
+    struct Track: Sendable {
+        let url: URL
+        let seconds: Double
+    }
+
+    /// Put system audio, the microphone, or both (mixed into one track)
+    /// into a finished video, in place. Blocks on FFmpeg.
+    static func muxAudio(video: URL, audio: Track?, mic: Track?) throws {
+        func path(_ track: Track?, _ body: (UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?)
+            -> UnsafeMutablePointer<CChar>? {
+            guard let track else { return body(nil) }
+            return track.url.path.withCString { body($0) }
+        }
         _ = try check(take(video.path.withCString { videoPath in
-            audio.path.withCString { rc_mux_audio(videoPath, $0, seconds) }
+            path(audio) { audioPath in
+                path(mic) { micPath in
+                    rc_mux_audio(videoPath, audioPath, audio?.seconds ?? 0, micPath, mic?.seconds ?? 0)
+                }
+            }
         }))
+    }
+
+    /// The microphones FFmpeg's AVFoundation input lists, by name.
+    static func microphones() throws -> [String] {
+        try check(take(rc_microphones()))["microphones"] as? [String] ?? []
+    }
+
+    /// `from..to` seconds of a video or GIF into `<stem>-trimmed.<ext>`
+    /// beside it, through the core trim. Blocks on FFmpeg.
+    static func saveTrimmed(_ source: URL, from: Double, to: Double) throws -> URL {
+        let answer = try check(take(source.path.withCString { rc_save_trimmed($0, from, to) }))
+        return URL(fileURLWithPath: answer["path"] as? String ?? "")
     }
 
     static func copyFile(_ url: URL) throws {

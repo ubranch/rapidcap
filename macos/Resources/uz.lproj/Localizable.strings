@@ -98,7 +98,6 @@
 "Taken by another app – pick another" = "Boshqa ilova band qilgan – boshqasini tanlang";
 "Save to" = "Saqlash joyi";
 "Open" = "Ochish";
-"RapidCap %@ · settings schema %lld" = "RapidCap %@ · sozlamalar sxemasi %lld";
 "Advanced" = "Qo'shimcha";
 "Frame rate" = "Kadr tezligi";
 "%lld fps" = "%lld fps";
@@ -136,7 +135,7 @@
 "Allow RapidCap in System Settings › Privacy & Security › Screen Recording." = "RapidCap'ga ruxsat bering: System Settings › Privacy & Security › Screen Recording.";
 "Settings could not be read: %@" = "Sozlamalarni o'qib bo'lmadi: %@";
 "Settings were not saved: %@" = "Sozlamalar saqlanmadi: %@";
-"Recording without system audio: %@" = "Tizim ovozisiz yozilmoqda: %@";
+"Recording without sound: %@" = "Ovozsiz yozilmoqda: %@";
 "saved without sound: %@" = "ovozsiz saqlandi: %@";
 "Saved, but %@" = "Saqlandi, lekin %@";
 "not copied: %@" = "nusxalanmadi: %@";
@@ -191,3 +190,20 @@
 "Saved %@" = "Saqlandi: %@";
 "Failed: %@" = "Xato: %@";
 "The saved picture cannot show: %@" = "Saqlangan rasmda bu belgilar chiqmaydi: %@";
+"Background" = "Fon";
+"Padding" = "Chekka";
+"Corners" = "Burchaklar";
+"Shadow" = "Soya";
+"Gradient %lld" = "Gradient %lld";
+"Solid" = "Bir xil rang";
+"Microphone" = "Mikrofon";
+"Mixed with system audio into videos" = "Videoda tizim ovozi bilan aralashadi";
+"microphone not found: %@" = "mikrofon topilmadi: %@";
+"no sound arrived from the microphone" = "mikrofondan ovoz kelmadi";
+"saved without part of the sound: %@" = "ovozning bir qismisiz saqlandi: %@";
+"Show clicks" = "Bosishlarni ko'rsatish";
+"A ring at each click in videos and GIFs" = "Video va GIFda har bosishda halqa";
+"Measure" = "O'lchash";
+"Trim %@ – %@" = "Kesish %@ – %@";
+"Save trimmed" = "Kesilganini saqlash";
+"Trim failed: %@" = "Kesib bo'lmadi: %@";

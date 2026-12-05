@@ -36,11 +36,55 @@ use tray_icon::{
 use crate::i18n::t;
 use crate::tray::{self, TrayState};
 
+#[cfg(windows)]
+mod clicks;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod window_rects;
 #[cfg(windows)]
 mod windows;
+
+#[cfg(windows)]
+pub use clicks::set_click_rings;
+#[cfg(windows)]
+pub(crate) use windows::{hide_window_later, on_window_thread, window_thread_flushed};
+
+/// `WindowOptions::show` for a window `show_placed` will move. Windows opens
+/// it hidden: placing it means `SetWindowPos`, which sends WM_SIZE/WM_MOVE
+/// straight back into GPUI, and inside the App update that opened the window
+/// GPUI cannot borrow the app ("RefCell already borrowed"). Hidden, it never
+/// paints at GPUI's logical guess before it lands.
+pub const OPEN_SHOWN: bool = !cfg!(windows);
+
+/// Move `hwnd` to device pixels `x, y, width, height`. On Windows this runs
+/// after the current App update and then shows the window (with focus when
+/// `activate`); on macOS it places synchronously, as before.
+pub fn show_placed(
+    cx: &gpui::App,
+    hwnd: isize,
+    (x, y, width, height): (i32, i32, i32, i32),
+    activate: bool,
+) {
+    #[cfg(windows)]
+    cx.spawn(async move |cx| {
+        // Whatever the window thread still holds - the panel re-minimized
+        // after the freeze - lands first, so it cannot take activation back
+        // from this window once it is shown.
+        let flushed = windows::window_thread_flushed();
+        let _ = cx
+            .background_executor()
+            .spawn(async move { flushed.recv() })
+            .await;
+        place_window(hwnd, x, y, width, height);
+        windows::show_window(hwnd, activate);
+    })
+    .detach();
+    #[cfg(not(windows))]
+    {
+        let _ = (cx, activate);
+        place_window(hwnd, x, y, width, height);
+    }
+}
 
 #[cfg(target_os = "macos")]
 pub use macos::{
@@ -167,7 +211,7 @@ const MENU_STATE: &str = "state";
 /// A table rather than a `match`, because the lookup runs both ways: the menu
 /// builder needs an id for a command, and `MenuEvent` - a `'static` closure
 /// that never sees the app - needs the command back out of an id.
-const MENU_COMMANDS: [(&str, CaptureCommand); 14] = [
+const MENU_COMMANDS: [(&str, CaptureCommand); 15] = [
     ("capture-region", CaptureCommand::CaptureRegion),
     ("capture-window", CaptureCommand::CaptureActiveWindow),
     ("record-video", CaptureCommand::ToggleVideo),
@@ -185,6 +229,7 @@ const MENU_COMMANDS: [(&str, CaptureCommand); 14] = [
     ("stop-recording", CaptureCommand::Stop),
     ("copy-text", CaptureCommand::CopyText),
     ("pin-region", CaptureCommand::Pin),
+    ("measure", CaptureCommand::Measure),
 ];
 
 fn menu_id(command: CaptureCommand) -> &'static str {
@@ -287,7 +332,7 @@ pub fn shortcut_label(command: CaptureCommand) -> Option<String> {
 /// lookup, so it binds no "window under pointer" chord, and its GPUI build
 /// has no Copy text or Pin.
 #[cfg(not(target_os = "macos"))]
-pub const HOTKEY_COUNT: usize = 12;
+pub const HOTKEY_COUNT: usize = 13;
 #[cfg(target_os = "macos")]
 pub const HOTKEY_COUNT: usize = 9;
 
@@ -331,6 +376,8 @@ pub fn default_hotkey_specs() -> [HotkeySpec; HOTKEY_COUNT] {
         CaptureCommand::CopyText,
         #[cfg(not(target_os = "macos"))]
         CaptureCommand::Pin,
+        #[cfg(not(target_os = "macos"))]
+        CaptureCommand::Measure,
     ]
     .map(|command| match default_chords(command).first() {
         Some(&(modifiers, code)) => HotkeySpec::new(modifiers, code, command),
@@ -737,6 +784,8 @@ fn menu_actions(state: &CaptureState) -> Vec<MenuAction> {
             MenuAction::new(CaptureCommand::CopyText, t("Copy text")),
             #[cfg(windows)]
             MenuAction::new(CaptureCommand::Pin, t("Pin to screen")),
+            #[cfg(windows)]
+            MenuAction::new(CaptureCommand::Measure, t("Measure")),
             MenuAction::new(CaptureCommand::ToggleVideo, t("Record video")),
             MenuAction::new(CaptureCommand::ToggleGif, t("Record GIF")),
         ]),

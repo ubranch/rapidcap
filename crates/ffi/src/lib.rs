@@ -11,20 +11,21 @@
 //! uses, with no second copy in here to drift.
 
 use std::{
-    ffi::{CStr, CString, c_char},
+    ffi::{CStr, CString, OsString, c_char},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     ptr,
     sync::Arc,
+    time::Duration,
 };
 
 use rapidcap_capture::{
-    AnnotateError, Annotation, AppPaths, Beautify, CaptureKind, CaptureTarget, FrozenScreen,
-    LastRegion, PhysicalRegion, RawFrame, RecordingSession, Settings, SettingsStore,
-    capture_and_save, edited_path, encode_gif, ffmpeg_path, hold_frozen, media_duration,
-    microphones, recording_paths, release_frozen, render, save_rendered, write_clipboard,
-    write_clipboard_file,
+    AnnotateError, Annotation, AppPaths, Beautify, CaptureKind, CaptureTarget, DEFAULT_THRESHOLD,
+    FrozenScreen, LastRegion, PhysicalRegion, PixelGrid, RawFrame, RecordingSession, Settings,
+    SettingsStore, capture_and_save, edited_path, encode_gif, ffmpeg_path, hold_frozen,
+    measure_edges, media_duration, microphones, recording_paths, release_frozen, render,
+    save_rendered, save_trimmed, write_clipboard, write_clipboard_file,
 };
 use serde_json::{Value, json};
 
@@ -464,61 +465,102 @@ pub unsafe extern "C" fn rc_copy_file(path: *const c_char) -> *mut c_char {
     }
 }
 
-/// Put a separately recorded audio track into a finished video, in place.
+/// Put separately recorded sound into a finished video, in place: system
+/// audio, the microphone, or both mixed into one track.
 ///
-/// The macOS recorder takes the picture through FFmpeg and the system audio
-/// through ScreenCaptureKit, so the two meet here after both have stopped.
-/// They stop together but do not start together - FFmpeg's first frame comes
-/// a moment after its launch - so the track is lined up by its end: trimmed at
-/// the front when it runs longer than the video, delayed when it runs shorter.
+/// The macOS recorder takes the picture apart from the sound, so they meet
+/// here after all have stopped. They stop together but do not start
+/// together, so each track is lined up by its end: trimmed at the front when
+/// it runs longer than the video, delayed when it runs shorter. Either track
+/// may be null; with both null the video is left as it is.
 /// `{}` on success; on failure the video is left as it was, without sound.
 ///
 /// # Safety
-/// `video` and `audio` are NUL-terminated strings valid for the call.
+/// `video` is a NUL-terminated string valid for the call; `audio` and `mic`
+/// are null or one too.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rc_mux_audio(
     video: *const c_char,
     audio: *const c_char,
     audio_seconds: f64,
+    mic: *const c_char,
+    mic_seconds: f64,
 ) -> *mut c_char {
-    let (Some(video), Some(audio)) = (unsafe { read(video) }, unsafe { read(audio) }) else {
+    let Some(video) = (unsafe { read(video) }) else {
         return error("no file given");
     };
-    match mux_audio(Path::new(&video), Path::new(&audio), audio_seconds) {
+    let tracks: Vec<(PathBuf, f64)> = [
+        (unsafe { read(audio) }, audio_seconds),
+        (unsafe { read(mic) }, mic_seconds),
+    ]
+    .into_iter()
+    .filter_map(|(path, seconds)| Some((PathBuf::from(path?), seconds)))
+    .collect();
+    match mux_audio(Path::new(&video), &tracks) {
         Ok(()) => into_c(json!({})),
         Err(problem) => error(problem),
     }
 }
 
-fn mux_audio(video: &Path, audio: &Path, audio_seconds: f64) -> Result<(), String> {
-    let ffmpeg = ffmpeg_path().map_err(|problem| problem.to_string())?;
-    let late =
-        media_duration(&ffmpeg, video).map_or(0.0, |video| video.as_secs_f64() - audio_seconds);
-    // Positive: the audio began after the first frame and waits that long.
-    // Negative: it began before, and that much is cut from its front.
-    let align = if late >= 0.0 {
-        ["-itsoffset".to_string(), format!("{late:.3}")]
+/// FFmpeg arguments that put `tracks` under `video`'s picture into `joined`.
+/// Each track carries its offset: positive waits that long, negative cuts
+/// that much from its front. One track is copied, its wait an `-itsoffset`.
+/// Two are mixed into one AAC track; `amix` mixes samples from each input's
+/// start and ignores timestamps, so there the wait is real silence
+/// (`adelay`), and the default normalisation keeps the sum from clipping, as
+/// on Windows.
+fn mux_args(video: &Path, tracks: &[(PathBuf, f64)], joined: &Path) -> Vec<OsString> {
+    let mix = tracks.len() > 1;
+    let mut args: Vec<OsString> = ["-hide_banner", "-loglevel", "error", "-y", "-i"]
+        .map(OsString::from)
+        .into();
+    args.push(video.into());
+    for (track, late) in tracks {
+        if *late < 0.0 {
+            args.extend(["-ss".into(), format!("{:.3}", -late).into()]);
+        } else if !mix {
+            args.extend(["-itsoffset".into(), format!("{late:.3}").into()]);
+        }
+        args.extend(["-i".into(), track.into()]);
+    }
+    if mix {
+        let mut graph = String::new();
+        for (index, (_, late)) in tracks.iter().enumerate() {
+            let input = index + 1;
+            let delay = (late.max(0.0) * 1000.0).round() as u64;
+            graph.push_str(&format!("[{input}:a]adelay={delay}:all=1[d{input}];"));
+        }
+        for input in 1..=tracks.len() {
+            graph.push_str(&format!("[d{input}]"));
+        }
+        graph.push_str(&format!("amix=inputs={}:duration=longest[a]", tracks.len()));
+        args.extend(["-filter_complex".into(), graph.into()]);
+        args.extend(
+            [
+                "-map", "0:v:0", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+            ]
+            .map(OsString::from),
+        );
     } else {
-        ["-ss".to_string(), format!("{:.3}", -late)]
-    };
+        args.extend(["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"].map(OsString::from));
+    }
+    args.extend(["-movflags".into(), "+faststart".into(), joined.into()]);
+    args
+}
+
+fn mux_audio(video: &Path, tracks: &[(PathBuf, f64)]) -> Result<(), String> {
+    if tracks.is_empty() {
+        return Ok(());
+    }
+    let ffmpeg = ffmpeg_path().map_err(|problem| problem.to_string())?;
+    let length = media_duration(&ffmpeg, video).map(|video| video.as_secs_f64());
+    let aligned: Vec<(PathBuf, f64)> = tracks
+        .iter()
+        .map(|(track, seconds)| (track.clone(), length.map_or(0.0, |video| video - seconds)))
+        .collect();
     let joined = video.with_extension("audio.mp4");
     let output = Command::new(&ffmpeg)
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-        .arg(video)
-        .args(align)
-        .arg("-i")
-        .arg(audio)
-        .args([
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-c",
-            "copy",
-            "-movflags",
-            "+faststart",
-        ])
-        .arg(&joined)
+        .args(mux_args(video, &aligned, &joined))
         .output()
         .map_err(|problem| format!("ffmpeg did not start: {problem}"))?;
     if !output.status.success() {
@@ -529,8 +571,73 @@ fn mux_audio(video: &Path, audio: &Path, audio_seconds: f64) -> Result<(), Strin
         ));
     }
     fs::rename(&joined, video).map_err(|problem| format!("adding audio failed: {problem}"))?;
-    let _ = fs::remove_file(audio);
+    for (track, _) in tracks {
+        let _ = fs::remove_file(track);
+    }
     Ok(())
+}
+
+/// The video preview's "Save trimmed": `from..to` seconds of `source` into
+/// `<stem>-trimmed[-n].<ext>` beside it (a GIF stays a GIF), through the
+/// same core trim the Windows player uses. `{"path": "..."}` or an error.
+///
+/// # Safety
+/// `source` is a NUL-terminated string valid for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_save_trimmed(source: *const c_char, from: f64, to: f64) -> *mut c_char {
+    let Some(source) = (unsafe { read(source) }) else {
+        return error("no file given");
+    };
+    if !(from.is_finite() && to.is_finite() && from >= 0.0 && to > from) {
+        return error("the trim is empty");
+    }
+    match save_trimmed(
+        Path::new(&source),
+        Duration::from_secs_f64(from),
+        Duration::from_secs_f64(to),
+    ) {
+        Ok(path) => into_c(json!({ "path": path })),
+        Err(problem) => error(problem),
+    }
+}
+
+/// The pixel ruler: the same-colour run through (`x`, `y`) of a top-down
+/// BGRA still of `stride`-byte rows. `outer` (Shift) also crosses the band
+/// that stopped the scan. `{"left","right","top","bottom"}`: inclusive pixel
+/// coordinates of the last same-colour pixel each way, or an error when the
+/// point is off the image.
+///
+/// # Safety
+/// `bgra` is null or points at `stride * height` readable bytes for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_measure(
+    bgra: *const u8,
+    stride: u32,
+    width: u32,
+    height: u32,
+    x: u32,
+    y: u32,
+    outer: bool,
+) -> *mut c_char {
+    if bgra.is_null() || stride < width.saturating_mul(4) {
+        return error("no image given");
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(bgra, stride as usize * height as usize) };
+    let grid = PixelGrid {
+        bytes,
+        width,
+        height,
+        stride,
+    };
+    match measure_edges(&grid, x, y, DEFAULT_THRESHOLD, outer) {
+        Some(edges) => into_c(json!({
+            "left": edges.left,
+            "right": edges.right,
+            "top": edges.top,
+            "bottom": edges.bottom,
+        })),
+        None => error("the point is off the image"),
+    }
 }
 
 /// The editor's text font: the same file the Windows editor renders with,
@@ -770,5 +877,76 @@ mod tests {
     fn missing_glyphs_names_what_inter_cannot_draw() {
         assert_eq!(missing_glyphs("Hi, Toshkent! 12"), "");
         assert_eq!(missing_glyphs("a 漢字漢"), "漢字");
+    }
+
+    fn strings(args: Vec<OsString>) -> Vec<String> {
+        args.into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn one_track_is_copied_with_its_offset() {
+        let args = strings(mux_args(
+            Path::new("v.mp4"),
+            &[(PathBuf::from("a.m4a"), 0.25)],
+            Path::new("v.audio.mp4"),
+        ));
+        let joined = args.join(" ");
+        assert!(
+            joined.contains("-i v.mp4 -itsoffset 0.250 -i a.m4a"),
+            "{joined}"
+        );
+        assert!(joined.contains("-map 0:v:0 -map 1:a:0 -c copy"), "{joined}");
+        assert!(!joined.contains("amix"), "{joined}");
+        assert_eq!(args.last().map(String::as_str), Some("v.audio.mp4"));
+    }
+
+    #[test]
+    fn system_audio_and_microphone_mix_into_one_track() {
+        let joined = strings(mux_args(
+            Path::new("v.mp4"),
+            &[
+                (PathBuf::from("a.m4a"), -0.5),
+                (PathBuf::from("m.m4a"), 0.25),
+            ],
+            Path::new("o.mp4"),
+        ))
+        .join(" ");
+        // A late track waits as silence, not as a timestamp amix ignores.
+        assert!(joined.contains("-ss 0.500 -i a.m4a -i m.m4a"), "{joined}");
+        assert!(!joined.contains("-itsoffset"), "{joined}");
+        assert!(
+            joined.contains(
+                "[1:a]adelay=0:all=1[d1];[2:a]adelay=250:all=1[d2];\
+                 [d1][d2]amix=inputs=2:duration=longest[a]"
+            ),
+            "{joined}"
+        );
+        assert!(!joined.contains("normalize=0"), "{joined}");
+        assert!(joined.contains("-map [a] -c:v copy -c:a aac"), "{joined}");
+    }
+
+    #[test]
+    fn measure_finds_the_run_under_the_point() {
+        // 6x3 BGRA, stride padded to 28: white with a black column at x = 4.
+        let mut bgra = [255u8; 28 * 3];
+        for row in 0..3 {
+            bgra[row * 28 + 16..row * 28 + 20].copy_from_slice(&[0, 0, 0, 255]);
+        }
+        let answer = take(unsafe { rc_measure(bgra.as_ptr(), 28, 6, 3, 1, 1, false) });
+        assert_eq!(
+            answer,
+            json!({ "left": 0, "right": 3, "top": 0, "bottom": 2 })
+        );
+        let off = take(unsafe { rc_measure(bgra.as_ptr(), 28, 6, 3, 9, 1, false) });
+        assert!(off["error"].is_string(), "{off}");
+    }
+
+    #[test]
+    fn an_empty_trim_is_refused_before_ffmpeg() {
+        let source = CString::new("clip.mp4").unwrap();
+        let answer = take(unsafe { rc_save_trimmed(source.as_ptr(), 2.0, 1.0) });
+        assert_eq!(answer, json!({ "error": "the trim is empty" }));
     }
 }

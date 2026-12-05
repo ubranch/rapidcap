@@ -21,6 +21,7 @@ mod theme;
 mod thumbs;
 #[cfg(windows)]
 mod toast;
+mod trash;
 mod tray;
 mod window;
 
@@ -151,6 +152,7 @@ fn main() -> anyhow::Result<()> {
         .detach();
         install_app_menu(cx, &controller);
         editor::install(cx, &controller);
+        trash::install(cx, &controller);
         let recording_stop = Arc::new(Mutex::new(None::<mpsc::Sender<RecordingControl>>));
         let recording_hud = Rc::new(RefCell::new(None));
         // Bumped by every delayed-still countdown; see that arm.
@@ -191,6 +193,7 @@ fn main() -> anyhow::Result<()> {
                 | CaptureCommand::ToggleGif
                 | CaptureCommand::CopyText
                 | CaptureCommand::Pin
+                | CaptureCommand::Measure
                     if matches!(controller.read(cx).state(), CaptureState::Selecting(_)) =>
                 {
                     let _ = main_window.update(cx, |_view, window, _cx| {
@@ -807,6 +810,20 @@ fn main() -> anyhow::Result<()> {
         // minimised and the HUD sits over some other part of the display, so it
         // has to carry the capture state rather than stay a static badge. The
         // same push holds pause/restart/stop chords only while recording.
+        // "Show clicks": the mouse hook lives exactly as long as a video or GIF
+        // is actively recording, and goes when it pauses or stops.
+        #[cfg(windows)]
+        cx.observe(&controller, |controller, _cx| {
+            let controller = controller.read(_cx);
+            platform::set_click_rings(
+                controller.settings().show_clicks
+                    && matches!(
+                        controller.state(),
+                        CaptureState::Recording(CaptureKind::Video | CaptureKind::Gif)
+                    ),
+            );
+        })
+        .detach();
         cx.observe(&controller, |controller, cx| {
             let state = controller.read(cx).state().clone();
             let runtime = cx.global::<PlatformRuntime>();

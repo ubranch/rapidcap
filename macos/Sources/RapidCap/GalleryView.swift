@@ -184,9 +184,7 @@ private struct Tile: View {
                         }
                         action("folder", String(localized: "Show in Finder")) { model.reveal(file.url) }
                         action("trash", String(localized: "Move to Trash")) {
-                            guard (try? FileManager.default.trashItem(at: file.url, resultingItemURL: nil)) != nil
-                            else { return }
-                            if model.previewing == file.url { model.closePreview() }
+                            guard model.trash(file.url) else { return }
                             trashed()
                         }
                     }

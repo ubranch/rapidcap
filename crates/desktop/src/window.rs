@@ -289,8 +289,20 @@ impl MainWindow {
             false
         });
         let event_subscription = cx.subscribe(&controller, |this, _, event: &CaptureEvent, cx| {
-            let CaptureEvent::OutputSaved(output) = event else {
-                return;
+            let output = match event {
+                CaptureEvent::OutputSaved(output) => output,
+                CaptureEvent::OutputTrashed(trashed) => {
+                    if this
+                        .saved
+                        .as_ref()
+                        .is_some_and(|saved| crate::trash::same_file(trashed, &saved.path))
+                    {
+                        this.saved = None;
+                        cx.notify();
+                    }
+                    return;
+                }
+                CaptureEvent::StateChanged(_) => return,
             };
             this.saved = Some(Saved::new(output));
             cx.notify();
@@ -2165,6 +2177,7 @@ fn kind_noun(kind: CaptureKind) -> &'static str {
         CaptureKind::ActiveWindowScreenshot => t("Window"),
         CaptureKind::Text => t("Text"),
         CaptureKind::Pin => t("Pin"),
+        CaptureKind::Measure => t("Measure"),
     }
 }
 
@@ -2411,11 +2424,17 @@ pub fn open_main_window(
     // half-screen default wins the race about one launch in five.
     if let Some(hwnd) = handle.update(cx, |_view, window, _cx| panel_hwnd(window))? {
         remember_main_window(hwnd);
-        // Lock first: dropping `WS_THICKFRAME` changes the frame, and a size
-        // measured against the old frame left a strip of empty body under the
-        // footer.
-        lock_window_size();
-        place_main_window(theme::scaled(theme::PANEL_W), theme::scaled(theme::PANEL_H));
+        // Spawned behind the resize task so it runs after it, and outside the
+        // App update that opened the window: its SetWindowPos sends WM_SIZE
+        // straight into GPUI, which cannot borrow the app in here.
+        cx.spawn(async move |_cx| {
+            // Lock first: dropping `WS_THICKFRAME` changes the frame, and a
+            // size measured against the old frame left a strip of empty body
+            // under the footer.
+            lock_window_size();
+            place_main_window(theme::scaled(theme::PANEL_W), theme::scaled(theme::PANEL_H));
+        })
+        .detach();
     }
     Ok(handle)
 }

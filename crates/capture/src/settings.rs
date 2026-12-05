@@ -52,6 +52,10 @@ pub struct Settings {
     /// Absent reads as on.
     #[serde(default = "show_toast_default")]
     pub show_capture_toast: bool,
+    /// Whether each mouse press draws a short ring into a video or GIF
+    /// recording. Absent reads as off.
+    #[serde(default)]
+    pub show_clicks: bool,
     /// Rebound global shortcuts, keyed by command id (`capture-region`), each
     /// a `global-hotkey` chord string such as `control+shift+KeyR`. Only the
     /// commands moved off their default are stored; absent means defaults.
@@ -142,6 +146,7 @@ impl Default for Settings {
             countdown_seconds: 5,
             hide_panel_while_capturing: true,
             show_capture_toast: true,
+            show_clicks: false,
             shortcuts: BTreeMap::new(),
             hotkeys: Retired,
             last_region: None,

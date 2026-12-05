@@ -985,6 +985,7 @@ const fn field_id(command: CaptureCommand) -> &'static str {
         CaptureCommand::Stop => "hotkey-stop-field",
         CaptureCommand::CopyText => "hotkey-copy-text-field",
         CaptureCommand::Pin => "hotkey-pin-field",
+        CaptureCommand::Measure => "hotkey-measure-field",
     }
 }
 
@@ -1010,6 +1011,7 @@ pub(crate) fn command_name(command: CaptureCommand) -> &'static str {
         CaptureCommand::Stop => t("Stop recording"),
         CaptureCommand::CopyText => t("Copy text"),
         CaptureCommand::Pin => t("Pin to screen"),
+        CaptureCommand::Measure => t("Measure"),
     }
 }
 
@@ -1033,6 +1035,7 @@ pub(crate) fn command_description(command: CaptureCommand) -> &'static str {
         CaptureCommand::Cancel => t("Close the capture without saving."),
         CaptureCommand::CopyText => t("Drag over text or a QR code to copy it."),
         CaptureCommand::Pin => t("Drag over an area to pin it above other windows."),
+        CaptureCommand::Measure => t("Measure distances between edges on the screen."),
     }
 }
 
@@ -1053,6 +1056,7 @@ const fn command_id(command: CaptureCommand) -> &'static str {
         CaptureCommand::Stop => "hotkey-stop",
         CaptureCommand::CopyText => "hotkey-copy-text",
         CaptureCommand::Pin => "hotkey-pin",
+        CaptureCommand::Measure => "hotkey-measure",
     }
 }
 
@@ -1143,7 +1147,7 @@ impl Render for SettingsView {
             )
             .child(
                 // The file, named, for the settings this screen deliberately
-                // does not show: the schema version, the audio channel count
+                // does not show: the audio channel count
                 // and the raw NVENC strings all live there and nowhere else.
                 div()
                     .flex()
@@ -1151,11 +1155,7 @@ impl Render for SettingsView {
                     .gap(theme::u(2.0))
                     .text_size(theme::u(theme::TEXT_CAPTION))
                     .text_color(theme::text_tertiary())
-                    .child(
-                        t("RapidCap {version} · settings schema v{schema}")
-                            .replace("{version}", env!("CARGO_PKG_VERSION"))
-                            .replace("{schema}", &settings.schema_version.to_string()),
-                    )
+                    .child(format!("RapidCap {}", env!("CARGO_PKG_VERSION")))
                     .child(div().truncate().child(home_relative(&paths.settings_file))),
             )
     }
@@ -1322,6 +1322,31 @@ impl SettingsView {
                     this.controller.update(cx, |controller, cx| {
                         controller.edit_settings(
                             |settings| settings.show_capture_toast = !settings.show_capture_toast,
+                            cx,
+                        )
+                    });
+                })),
+            )
+            .into_any_element(),
+        );
+        #[cfg(windows)]
+        rows.insert(
+            4,
+            controls::row(
+                "settings-clicks",
+                t("Show clicks"),
+                Some(t("Draw a ring at each mouse click while recording.").into()),
+            )
+            .child(
+                controls::toggle(
+                    "settings-clicks-toggle",
+                    t("Show clicks"),
+                    settings.show_clicks,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.controller.update(cx, |controller, cx| {
+                        controller.edit_settings(
+                            |settings| settings.show_clicks = !settings.show_clicks,
                             cx,
                         )
                     });

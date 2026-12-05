@@ -29,6 +29,8 @@ pub enum CaptureCommand {
     CopyText,
     /// Pick a region and pin it on screen in an always-on-top window.
     Pin,
+    /// Open the frozen screen as a pixel ruler; nothing is saved.
+    Measure,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -41,6 +43,8 @@ pub enum CaptureKind {
     Text,
     /// A region shown in a pin window; nothing is saved.
     Pin,
+    /// The pixel ruler over the frozen screen; nothing is captured.
+    Measure,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -198,6 +202,8 @@ pub struct SavedOutput {
 pub enum CaptureEvent {
     StateChanged(CaptureState),
     OutputSaved(SavedOutput),
+    /// A saved capture went to the Recycle Bin; anything showing it lets go.
+    OutputTrashed(std::path::PathBuf),
 }
 
 #[cfg(test)]

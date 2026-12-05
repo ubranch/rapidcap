@@ -225,6 +225,11 @@ impl AppController {
     /// The comparison is what makes the guard general: `Settings` is `PartialEq`
     /// and small, so an edit that writes the value already there costs a clone
     /// and saves a disk write plus a repaint.
+    /// A saved capture is in the Recycle Bin: tell whatever shows it.
+    pub fn forget_output(&mut self, trashed: std::path::PathBuf, cx: &mut Context<Self>) {
+        cx.emit(CaptureEvent::OutputTrashed(trashed));
+    }
+
     pub fn edit_settings(&mut self, edit: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
         let mut next = self.settings.clone();
         edit(&mut next);
@@ -374,6 +379,7 @@ impl AppController {
             }
             CaptureCommand::CopyText => self.start(CaptureKind::Text),
             CaptureCommand::Pin => self.start(CaptureKind::Pin),
+            CaptureCommand::Measure => self.start(CaptureKind::Measure),
             CaptureCommand::ToggleVideo => self.toggle_recording(CaptureKind::Video),
             CaptureCommand::ToggleGif => self.toggle_recording(CaptureKind::Gif),
             CaptureCommand::TogglePause => self.toggle_pause(),

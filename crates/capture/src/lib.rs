@@ -4,11 +4,13 @@ mod extract;
 mod frozen;
 mod geometry;
 mod image_file;
+mod measure;
 mod naming;
 mod recording;
 mod screenshot;
 mod settings;
 mod state;
+mod trim;
 
 // One screenshot backend per platform, each exporting the same
 // `capture_screenshot`. There is no trait: with exactly one implementation
@@ -40,6 +42,9 @@ pub use frozen::freeze_screen;
 pub use frozen::{FrozenScreen, hold_frozen, release_frozen, take_frozen_crop};
 pub use geometry::{CaptureError, CaptureTarget, CapturedFrame, PhysicalRegion, RawFrame};
 pub use image_file::{ImageFileError, save_screenshot};
+pub use measure::{
+    DEFAULT_THRESHOLD, Edges, PixelGrid, distance_label, measure_edges, same_colour, size_label,
+};
 pub use naming::OutputNamer;
 pub use recording::{
     RecordingError, RecordingSession, encode_gif, ffmpeg_path, media_duration, microphones,
@@ -54,6 +59,7 @@ pub use state::{
     CaptureCommand, CaptureEvent, CaptureFailure, CaptureKind, CaptureState, SavedOutput,
     StateError,
 };
+pub use trim::{reserve_trimmed, save_trimmed, trim_passes};
 
 #[cfg(test)]
 mod tests {

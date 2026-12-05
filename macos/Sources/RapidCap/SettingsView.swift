@@ -92,6 +92,8 @@ struct SettingsView: View {
     let model: AppModel
     @Local private var advanced = false
     @Local private var inDock = DockIcon.shown
+    /// What `rc_microphones` lists; read once when the settings open.
+    @Local private var microphones: [String] = []
 
     var body: some View {
         ScrollView {
@@ -128,6 +130,14 @@ struct SettingsView: View {
                             Toggle("", isOn: bind(\.audio.enabled)).toggleStyle(.switch)
                         }
                         divider
+                        row(String(localized: "Show clicks"), String(localized: "A ring at each click in videos and GIFs")) {
+                            Toggle("", isOn: bind(\.show_clicks)).toggleStyle(.switch)
+                        }
+                        divider
+                        row(String(localized: "Microphone"), String(localized: "Mixed with system audio into videos")) {
+                            microphonePicker
+                        }
+                        divider
                         row(String(localized: "Show in Dock"),
                             String(localized: "Off keeps RapidCap in the menu bar only")) {
                             Toggle("", isOn: $inDock).toggleStyle(.switch)
@@ -160,7 +170,7 @@ struct SettingsView: View {
                         .frame(minHeight: 34)
                     }
                     VStack(spacing: 2) {
-                        Text("RapidCap \(model.version) · settings schema \(model.settings.schema_version)")
+                        Text("RapidCap \(model.version)")
                         Text(homeRelative(model.paths.settings_file))
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -324,6 +334,22 @@ struct SettingsView: View {
     // MARK: building blocks
 
     private var divider: some View { Divider().opacity(0.3) }
+
+    /// None turns the microphone off. A saved device that is not plugged in
+    /// stays listed, so opening the settings never changes the choice.
+    private var microphonePicker: some View {
+        let saved = model.settings.audio.microphone
+        let names = microphones + (saved.map { microphones.contains($0) ? [] : [$0] } ?? [])
+        return Picker("", selection: bind(\.audio.microphone)) {
+            Text(String(localized: "None")).tag(String?.none)
+            ForEach(names, id: \.self) { Text($0).tag(String?.some($0)) }
+        }
+        .fixedSize()
+        .task {
+            let listed = await offMain { (try? Core.microphones()) ?? [] }
+            microphones = listed
+        }
+    }
 
     private func bind<T: Equatable>(_ path: WritableKeyPath<Settings, T>) -> Binding<T> {
         Binding(

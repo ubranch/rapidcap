@@ -81,6 +81,7 @@ fn kind_noun(kind: CaptureKind) -> &'static str {
         CaptureKind::ActiveWindowScreenshot => t("window"),
         CaptureKind::Text => t("text"),
         CaptureKind::Pin => t("pin"),
+        CaptureKind::Measure => t("measure"),
     }
 }
 

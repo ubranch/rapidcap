@@ -244,6 +244,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .repeatRegion: model.trigger(.repeatRegion)
         case .text: model.trigger(.text)
         case .pin: model.trigger(.pin)
+        case .measure: model.measure()
         }
     }
 
@@ -302,6 +303,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func menuRepeat() { model.trigger(.repeatRegion) }
     @objc private func menuText() { model.trigger(.text) }
     @objc private func menuPin() { model.trigger(.pin) }
+    @objc private func menuMeasure() { model.measure() }
     @objc private func menuShow() { show() }
     @objc private func menuGallery() { open(.gallery) }
     @objc private func menuFolder() { model.openOutput() }
@@ -336,6 +338,7 @@ extension AppDelegate: NSMenuDelegate {
         item(String(localized: "Repeat last region"), #selector(menuRepeat), "arrow.counterclockwise", .repeatRegion)
         item(String(localized: "Copy text"), #selector(menuText), "text.viewfinder", .text)
         item(String(localized: "Pin to screen"), #selector(menuPin), "pin", .pin)
+        item(String(localized: "Measure"), #selector(menuMeasure), "ruler", .measure)
         item(recordingVideo ? String(localized: "Stop recording") : String(localized: "Record video"),
              #selector(menuVideo), recordingVideo ? "stop.fill" : "video", .video)
         item(recordingGif ? String(localized: "Stop GIF") : String(localized: "Record GIF"), #selector(menuGif),

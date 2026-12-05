@@ -37,7 +37,7 @@ use crate::controls::{action_button, icon_button};
 use crate::gallery::{Kind, reveal_capture};
 use crate::i18n::t;
 use crate::icons::Icon;
-use crate::platform::{drag_file_out, move_to_trash, open_path};
+use crate::platform::{drag_file_out, open_path};
 use crate::player::{self, Player, Probe};
 use crate::theme;
 use crate::thumbs;
@@ -113,6 +113,18 @@ pub enum PreviewEvent {
 struct Slot(Option<WindowHandle<PreviewView>>);
 
 impl Global for Slot {}
+
+/// Close the preview when it shows `trashed` (already resolved).
+pub fn close_if_showing(trashed: &Path, cx: &mut App) {
+    if let Some(handle) = cx.try_global::<Slot>().and_then(|slot| slot.0) {
+        let _ = handle.update(cx, |view, window, _cx| {
+            if crate::trash::same_file(trashed, &view.path) {
+                view.stop_video(window);
+                window.remove_window();
+            }
+        });
+    }
+}
 
 /// Show `path` in the preview window, opening it if none is up.
 pub fn open_preview(
@@ -536,7 +548,7 @@ impl PreviewView {
     fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // FFmpeg holds the file open, and Windows will not recycle it then.
         self.stop_video(window);
-        if let Err(error) = move_to_trash(&self.path) {
+        if let Err(error) = crate::trash::trash_capture(&self.path, cx) {
             tracing::error!(%error, path = %self.path.display(), "delete capture");
             return;
         }
@@ -684,9 +696,9 @@ impl PreviewView {
         let source = self.path.clone();
         cx.spawn_in(window, async move |this, cx| {
             let saved = cx
-                .background_spawn(
-                    async move { player::save_trimmed(&source, trim.start, trim.end) },
-                )
+                .background_spawn(async move {
+                    rapidcap_capture::save_trimmed(&source, trim.start, trim.end)
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match saved {
                 Ok(path) if this.generation == generation => this.show(&path, window, cx),

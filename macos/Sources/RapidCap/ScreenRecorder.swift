@@ -120,8 +120,10 @@ final class ScreenRecorder: NSObject, SCStreamOutput, Recorder, @unchecked Senda
     }
 
     /// `fps` and `bitrate` from the video or the GIF settings; a GIF has no
-    /// bitrate and takes 0.
-    static func start(_ area: Area, fps: Int, bitrate: Int, gif: Bool) async throws -> ScreenRecorder {
+    /// bitrate and takes 0. `shown` is one window of ours that does belong
+    /// in the picture: the click rings.
+    static func start(_ area: Area, fps: Int, bitrate: Int, gif: Bool,
+                      shown: CGWindowID? = nil) async throws -> ScreenRecorder {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first(where: { $0.displayID == area.displayID }) else {
             throw CoreError(message: String(localized: "the display to record is gone"))
@@ -149,7 +151,8 @@ final class ScreenRecorder: NSObject, SCStreamOutput, Recorder, @unchecked Senda
         // Our own windows - the frame, the HUD - stay out of the picture.
         // `sharingType = .none` alone does not keep them out of this stream.
         let own = content.applications.filter { $0.processID == getpid() }
-        let filter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: [])
+        let rings = content.windows.filter { shown != nil && $0.windowID == shown }
+        let filter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: rings)
         let stream = SCStream(filter: filter, configuration: config, delegate: nil)
         do {
             try stream.addStreamOutput(recorder, type: .screen, sampleHandlerQueue: recorder.queue)

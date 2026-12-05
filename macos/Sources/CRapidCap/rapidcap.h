@@ -26,7 +26,15 @@ void rc_release_frozen(void);
 char *rc_set_last_region(const char *display, int32_t x, int32_t y, uint32_t width,
                          uint32_t height);
 char *rc_copy_file(const char *path);
-char *rc_mux_audio(const char *video, const char *audio, double audio_seconds);
+// audio and mic are null or a track recorded beside the video; two are mixed.
+char *rc_mux_audio(const char *video, const char *audio, double audio_seconds,
+                   const char *mic, double mic_seconds);
+// {"path": "<stem>-trimmed[-n].<ext>"}: from..to seconds of an MP4 or GIF.
+char *rc_save_trimmed(const char *source, double from, double to);
+// Pixel ruler over top-down BGRA: {"left","right","top","bottom"} inclusive,
+// the same-colour run through (x, y); outer also crosses the stopping band.
+char *rc_measure(const uint8_t *bgra, uint32_t stride, uint32_t width, uint32_t height,
+                 uint32_t x, uint32_t y, bool outer);
 // Editor: annotations_json is a JSON array of rapidcap_capture::Annotation,
 // beautify_json a Beautify object. rc_render_file writes `out` (null: the
 // core's <stem>-edited.png); rc_render_preview writes a new temp PNG. Both answer

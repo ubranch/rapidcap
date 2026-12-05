@@ -17,9 +17,8 @@
 //! one at the paused position, the same as a seek, which keeps every state of
 //! the player down to "running" or "gone".
 
-use std::ffi::OsString;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -123,105 +122,6 @@ pub fn trim_clock(at: Duration) -> String {
     } else {
         format!("{minutes:02}:{seconds:02}.{tenth}")
     }
-}
-
-/// `clip-trimmed.mp4` beside `source`, or `clip-trimmed-2.mp4` and up when
-/// an earlier trim is already there: a second trim never overwrites the first.
-pub fn trimmed_path(source: &Path) -> PathBuf {
-    let stem = source.file_stem().unwrap_or_default().to_string_lossy();
-    let ext = source.extension().unwrap_or_default().to_string_lossy();
-    let dir = source.parent().unwrap_or(Path::new(""));
-    (1..)
-        .map(|n| {
-            let suffix = if n == 1 {
-                String::new()
-            } else {
-                format!("-{n}")
-            };
-            dir.join(format!("{stem}-trimmed{suffix}.{ext}"))
-        })
-        .find(|path| !path.exists())
-        .expect("an unused name")
-}
-
-/// FFmpeg arguments that cut `from..to` out of `source` into `output`.
-///
-/// An MP4 cut from its very start is a stream copy: the file starts on a
-/// keyframe and the end cut needs none, so nothing is decoded. Any other start
-/// would snap back to the keyframe before it under `-c copy`, so it is encoded
-/// again with the recorder's encoder. A GIF is always encoded again, with one
-/// palette for the cut, the way the recorder makes it.
-pub fn trim_args(source: &Path, output: &Path, from: Duration, to: Duration) -> Vec<OsString> {
-    let gif = is_gif(source);
-    let mut args: Vec<OsString> = ["-hide_banner", "-nostdin", "-loglevel", "error"]
-        .map(OsString::from)
-        .into();
-    if !from.is_zero() {
-        args.extend(["-ss".into(), format!("{:.3}", from.as_secs_f64()).into()]);
-    }
-    args.extend(["-to".into(), format!("{:.3}", to.as_secs_f64()).into()]);
-    args.extend(["-i".into(), source.as_os_str().to_owned()]);
-    let tail: &[&str] = if gif {
-        &[
-            "-filter_complex",
-            "[0:v]split[pg][pu];[pg]palettegen=stats_mode=full:reserve_transparent=0[pal];\
-             [pu][pal]paletteuse=dither=sierra2_4a[v]",
-            "-map",
-            "[v]",
-            "-f",
-            "gif",
-        ]
-    } else if from.is_zero() {
-        &["-c", "copy", "-movflags", "+faststart", "-f", "mp4"]
-    } else {
-        &[
-            "-c:v",
-            "h264_nvenc",
-            "-preset",
-            "p7",
-            "-cq",
-            "19",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            "-movflags",
-            "+faststart",
-            "-f",
-            "mp4",
-        ]
-    };
-    args.extend(tail.iter().map(OsString::from));
-    args.extend(["-y".into(), output.as_os_str().to_owned()]);
-    args
-}
-
-fn is_gif(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
-}
-
-/// Write `from..to` of `source` to a new file beside it and return its path.
-/// FFmpeg writes a `.part` file that is renamed only once it is whole, so the
-/// gallery never lists a half-written trim.
-pub fn save_trimmed(source: &Path, from: Duration, to: Duration) -> anyhow::Result<PathBuf> {
-    anyhow::ensure!(to > from, "the trim is empty");
-    let output = trimmed_path(source);
-    let part = output.with_extension("part");
-    let result = ffmpeg()?
-        .args(trim_args(source, &part, from, to))
-        .stdout(Stdio::null())
-        .output()?;
-    if !result.status.success() {
-        let _ = std::fs::remove_file(&part);
-        anyhow::bail!(
-            "FFmpeg exited {}: {}",
-            result.status,
-            String::from_utf8_lossy(&result.stderr).trim()
-        );
-    }
-    std::fs::rename(&part, &output)?;
-    Ok(output)
 }
 
 /// What the sound thread has told the picture so far.
@@ -664,56 +564,6 @@ mod tests {
         assert_eq!(trim_clock(Duration::from_millis(2_190)), "00:02.1");
         assert_eq!(trim_clock(Duration::from_millis(74_800)), "01:14.8");
         assert_eq!(trim_clock(Duration::from_secs(3_661)), "1:01:01.0");
-    }
-
-    #[test]
-    fn trimmed_path_never_overwrites_an_earlier_trim() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("clip.mp4");
-        assert_eq!(trimmed_path(&source), dir.path().join("clip-trimmed.mp4"));
-        std::fs::write(dir.path().join("clip-trimmed.mp4"), b"").unwrap();
-        assert_eq!(trimmed_path(&source), dir.path().join("clip-trimmed-2.mp4"));
-    }
-
-    #[test]
-    fn trim_copies_from_the_start_and_encodes_otherwise() {
-        let join = |args: Vec<OsString>| {
-            args.iter()
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        let (src, out) = (Path::new("a.mp4"), Path::new("a.part"));
-        let head = join(trim_args(
-            src,
-            out,
-            Duration::ZERO,
-            Duration::from_millis(14_800),
-        ));
-        assert!(head.contains("-to 14.800 -i a.mp4 -c copy"), "{head}");
-        assert!(!head.contains("-ss"), "{head}");
-
-        let middle = join(trim_args(
-            src,
-            out,
-            Duration::from_millis(2_100),
-            Duration::from_secs(5),
-        ));
-        assert!(middle.contains("-ss 2.100 -to 5.000 -i a.mp4"), "{middle}");
-        assert!(middle.contains("-c:v h264_nvenc"), "{middle}");
-        assert!(middle.ends_with("-f mp4 -y a.part"), "{middle}");
-
-        let gif = join(trim_args(
-            Path::new("a.GIF"),
-            out,
-            Duration::from_secs(1),
-            Duration::from_secs(2),
-        ));
-        assert!(
-            gif.contains("palettegen") && gif.contains("-f gif"),
-            "{gif}"
-        );
-        assert!(!gif.contains("copy"), "{gif}");
     }
 
     const STDERR: &str = "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'a.mp4':

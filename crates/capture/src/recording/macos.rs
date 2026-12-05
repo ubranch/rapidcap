@@ -150,14 +150,45 @@ fn first_screen_device() -> Result<u32, RecordingError> {
         })
 }
 
-/// No microphones, because macOS records no audio at all.
+/// The AVFoundation audio input devices, by name.
 ///
-/// Not an empty list standing in for a failed enumeration: `ffmpeg_args` below
-/// declares no audio input on this platform, so there is nothing a chosen
-/// microphone could be mixed into. Offering one would be offering a setting
-/// that does nothing.
+/// The mac app records the chosen microphone through ScreenCaptureKit, so this
+/// list feeds its picker. The FFmpeg fallback in `ffmpeg_args` below still
+/// records no audio. `-list_devices` exits non-zero by design; only a listing
+/// that cannot be run at all is an error.
 pub(super) fn microphones() -> Result<Vec<String>, RecordingError> {
-    Ok(Vec::new())
+    let listing = Command::new(super::ffmpeg_path()?)
+        .args([
+            "-hide_banner",
+            "-f",
+            "avfoundation",
+            "-list_devices",
+            "true",
+            "-i",
+            "",
+        ])
+        .output()
+        .map_err(|error| RecordingError(format!("list AVFoundation devices failed: {error}")))?;
+    Ok(parse_audio_devices(&String::from_utf8_lossy(
+        &listing.stderr,
+    )))
+}
+
+/// Names after the `AVFoundation audio devices:` header, from lines shaped
+/// `[AVFoundation indev @ 0x..] [N] Name`. Lines before the header are video.
+fn parse_audio_devices(listing: &str) -> Vec<String> {
+    listing
+        .lines()
+        .skip_while(|line| !line.contains("AVFoundation audio devices:"))
+        .skip(1)
+        .filter_map(|line| {
+            let rest = line.split_once("] [")?.1;
+            let (index, name) = rest.split_once("] ")?;
+            index.parse::<u32>().ok()?;
+            let name = name.trim();
+            (!name.is_empty()).then(|| name.to_string())
+        })
+        .collect()
 }
 
 pub(super) fn ffmpeg_args(
@@ -282,6 +313,22 @@ mod tests {
         .join(" ");
         assert!(joined.contains("[0:v]crop=800:600:12:34[v]"), "{joined}");
         assert!(!joined.contains("palettegen"), "{joined}");
+    }
+
+    #[test]
+    fn audio_devices_are_the_lines_after_the_audio_header() {
+        let listing = "[AVFoundation indev @ 0x7f8] AVFoundation video devices:
+[AVFoundation indev @ 0x7f8] [0] FaceTime HD Camera
+[AVFoundation indev @ 0x7f8] [1] Capture screen 0
+[AVFoundation indev @ 0x7f8] AVFoundation audio devices:
+[AVFoundation indev @ 0x7f8] [0] MacBook Pro Microphone
+[AVFoundation indev @ 0x7f8] [1] Jabra [Link] 380
+: Input/output error";
+        assert_eq!(
+            parse_audio_devices(listing),
+            ["MacBook Pro Microphone", "Jabra [Link] 380"]
+        );
+        assert!(parse_audio_devices("no header here").is_empty());
     }
 
     #[test]

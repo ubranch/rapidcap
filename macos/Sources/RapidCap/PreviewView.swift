@@ -43,6 +43,7 @@ struct PreviewRoot: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipShape(.rect(cornerRadius: 12))
                     .padding(.horizontal, 12)
+                if isTrimmable(url) { TrimBar(url: url, model: model).id(url) }
                 actions(url)
             } else {
                 Spacer(minLength: 0)
@@ -99,11 +100,7 @@ struct PreviewRoot: View {
                 IconButton(symbol: "pin", help: String(localized: "Pin to screen")) { model.pin(url) }
             }
             IconButton(symbol: "trash", help: String(localized: "Move to Trash")) {
-                // The gallery's delete: to the Trash, then let the gallery
-                // list the folder again.
-                guard (try? FileManager.default.trashItem(at: url, resultingItemURL: nil)) != nil else { return }
-                model.capturesVersion += 1
-                model.closePreview()
+                model.trash(url)
             }
             Spacer(minLength: 6)
             IconButton(symbol: "arrow.up.forward.app", help: String(localized: "Open with default app")) {

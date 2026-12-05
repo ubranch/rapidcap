@@ -108,6 +108,8 @@ final class AppModel {
     @ObservationIgnored let overlay = OverlayController()
     @ObservationIgnored let hud = HudController()
     @ObservationIgnored let frame = FrameController()
+    @ObservationIgnored let clicks = ClickHighlighter()
+    @ObservationIgnored let measurer = MeasureController()
     @ObservationIgnored let toast = ToastController()
     @ObservationIgnored let pins = PinController()
     @ObservationIgnored weak var panel: NSWindow?
@@ -155,6 +157,23 @@ final class AppModel {
     func preview(_ url: URL) {
         previewing = url
         onPreview?(url)
+    }
+
+    /// Moves a capture to the Trash and forgets it everywhere it is shown:
+    /// the panel's "Saved" chip, an open preview and the gallery.
+    @discardableResult
+    func trash(_ url: URL) -> Bool {
+        guard (try? FileManager.default.trashItem(at: url, resultingItemURL: nil)) != nil else { return false }
+        // The gallery lists the folder and the core reports a path, so the
+        // two URLs can differ in form; compare the resolved file paths.
+        let same = { (other: URL?) in other?.resolvingSymlinksInPath().path == url.resolvingSymlinksInPath().path }
+        if same(lastSaved) {
+            savedClearTask?.cancel()
+            lastSaved = nil
+        }
+        if same(previewing) { closePreview() }
+        capturesVersion += 1
+        return true
     }
 
     func closePreview() {
@@ -217,6 +236,9 @@ final class AppModel {
     // MARK: commands
 
     func trigger(_ kind: CaptureKind) {
+        // The ruler is not a capture state; a capture begun over it closes it,
+        // or its windows would sit over the pick and the recording.
+        if measurer.isOpen { measurer.close() }
         switch state {
         case .idle:
             begin(kind)
@@ -230,6 +252,15 @@ final class AppModel {
             if current == kind { cancel() }
         case .finalizing:
             break
+        }
+    }
+
+    /// The pixel ruler over a still of every display; a second press closes it.
+    func measure() {
+        if measurer.isOpen { return measurer.close() }
+        guard state == .idle else { return }
+        measurer.open { [weak self] problem in
+            if let problem { self?.error = problem }
         }
     }
 
@@ -247,6 +278,7 @@ final class AppModel {
                 // Failed, or stopped, cancelled or replaced while FFmpeg paused.
                 guard ok, mine == session, state == .recording(kind) else { return }
                 audio?.pause()
+                clicks.pause()
                 pausedAt = Date()
                 state = .paused(kind)
             }
@@ -257,6 +289,7 @@ final class AppModel {
                 toggling = false
                 guard ok, mine == session, state == .paused(kind) else { return }
                 audio?.resume()
+                clicks.resume()
                 if let pausedAt { pausedTotal += Date().timeIntervalSince(pausedAt) }
                 pausedAt = nil
                 state = .recording(kind)
@@ -281,6 +314,7 @@ final class AppModel {
             countdownPick = nil
             hud.close()
             frame.close()
+            clicks.close()
             state = .idle
             restorePanel()
         case .recording, .paused:
@@ -289,6 +323,7 @@ final class AppModel {
             Task.detached { handle?.cancel() }
             hud.close()
             frame.close()
+            clicks.close()
             state = .idle
             restorePanel()
         default:
@@ -467,6 +502,7 @@ final class AppModel {
         countdownPick = nil
         hud.close()
         frame.close()
+        clicks.close()
         guard kind != .text, kind != .pin else {
             state = .idle
             return act(kind, pick)
@@ -532,12 +568,14 @@ final class AppModel {
         session += 1
         let mine = session
         unsettled += 1
-        if kind == .video && settings.audio.enabled { attachAudio(mine) }
+        if kind == .video && (settings.audio.enabled || settings.audio.microphone != nil) { attachAudio(mine) }
         let rect = pick.pixels
         let area = ScreenRecorder.area(pick.points)
         let gif = kind == .gif
         let fps = gif ? settings.gif.fps : settings.video.fps
         let bitrate = gif ? 0 : settings.video.bitrate
+        if settings.show_clicks { clicks.show(over: pick.points) }
+        let shown = clicks.windowID
         Task { [weak self] in
             var sck: (any Recorder)?
             var fallback: String?
@@ -545,7 +583,8 @@ final class AppModel {
             // recording is never lost to it.
             if let area {
                 do {
-                    sck = try await ScreenRecorder.start(area, fps: fps, bitrate: bitrate, gif: gif)
+                    sck = try await ScreenRecorder.start(area, fps: fps, bitrate: bitrate, gif: gif,
+                                                         shown: shown)
                 } catch {
                     fallback = error.localizedDescription
                 }
@@ -579,6 +618,7 @@ final class AppModel {
                 self.audio = nil
                 self.hud.close()
                 self.frame.close()
+                self.clicks.close()
                 self.state = .idle
                 self.error = error.localizedDescription
                 self.restorePanel()
@@ -586,16 +626,19 @@ final class AppModel {
         }
     }
 
-    /// System audio, started beside FFmpeg but never waited for: if the
-    /// system is slow to hand over sound - a permission prompt, say - the
-    /// recording goes ahead and the track joins when it comes. The core lines
-    /// the two up by their ends, so a late start only means silence first.
+    /// System audio and the microphone, started beside the picture but never
+    /// waited for: if the system is slow to hand over sound - a permission
+    /// prompt, say - the recording goes ahead and the tracks join when they
+    /// come. The core lines them up by their ends, so a late start only means
+    /// silence first.
     private func attachAudio(_ mine: Int) {
         let settings = settings.audio
         Task { [weak self] in
             let result: Result<SystemAudio, Error>
             do {
-                result = .success(try await SystemAudio.start(bitrate: settings.bitrate, channels: settings.channels))
+                result = .success(try await SystemAudio.start(bitrate: settings.bitrate, channels: settings.channels,
+                                                              systemAudio: settings.enabled,
+                                                              microphone: settings.microphone))
             } catch {
                 result = .failure(error)
             }
@@ -608,10 +651,13 @@ final class AppModel {
             case let .success(recorder) where live:
                 if case .paused = self.state { recorder.pause() }
                 self.audio = recorder
+                if let warning = recorder.warning {
+                    self.error = warning
+                }
             case let .success(recorder):
                 recorder.cancel()
             case let .failure(problem) where live:
-                self.error = String(localized: "Recording without system audio: \(problem.localizedDescription)")
+                self.error = String(localized: "Recording without sound: \(problem.localizedDescription)")
             case .failure:
                 break
             }
@@ -625,29 +671,39 @@ final class AppModel {
         audio = nil
         state = .finalizing(kind)
         frame.close()
+        clicks.close()
         unsettled += 1
         // Sound and picture stop at the same moment; closing the files can
         // then take as long as each needs.
         sound?.end()
         Task { [weak self] in
-            async let track = sound?.finish()
+            async let tracks = sound?.finish()
             var result = await offMain { Result { try handle.stop() } }
-            switch (result, await track) {
-            case let (.success(saved), .success(track)?):
-                let mixed = await offMain { Result { try Core.muxAudio(video: saved.path, audio: track.url,
-                                                                       seconds: track.seconds) } }
+            let finished = await tracks
+            let audio = try? finished?.audio?.get()
+            let mic = try? finished?.mic?.get()
+            let failures = [finished?.audio, finished?.mic].compactMap { track -> String? in
+                if case let .failure(problem)? = track { return problem.localizedDescription }
+                return nil
+            }
+            switch result {
+            case let .success(saved) where audio != nil || mic != nil:
+                let mixed = await offMain { Result { try Core.muxAudio(video: saved.path, audio: audio, mic: mic) } }
                 if case let .failure(problem) = mixed {
-                    try? FileManager.default.removeItem(at: track.url)
+                    for track in [audio, mic].compactMap({ $0 }) { try? FileManager.default.removeItem(at: track.url) }
                     result = .success(Core.Saved(path: saved.path,
                                                  note: String(localized: "saved without sound: \(problem.localizedDescription)")))
+                } else if let missing = failures.first {
+                    result = .success(Core.Saved(path: saved.path,
+                                                 note: String(localized: "saved without part of the sound: \(missing)")))
                 }
-            case let (.success(saved), .failure(problem)?):
-                result = .success(Core.Saved(path: saved.path,
-                                             note: String(localized: "saved without sound: \(problem.localizedDescription)")))
-            case let (.failure, .success(track)?):
-                try? FileManager.default.removeItem(at: track.url)
-            default:
-                break
+            case let .success(saved):
+                if let missing = failures.first {
+                    result = .success(Core.Saved(path: saved.path,
+                                                 note: String(localized: "saved without sound: \(missing)")))
+                }
+            case .failure:
+                for track in [audio, mic].compactMap({ $0 }) { try? FileManager.default.removeItem(at: track.url) }
             }
             self?.finish(result)
             self?.settle()
@@ -657,6 +713,7 @@ final class AppModel {
     private func finish(_ result: Result<Core.Saved, Error>) {
         hud.close()
         frame.close()
+        clicks.close()
         state = .idle
         recordingStarted = nil
         switch result {

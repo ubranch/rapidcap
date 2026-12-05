@@ -72,6 +72,7 @@ struct EditorView: View {
             .clipShape(.rect(cornerRadius: 12))
             .padding(.horizontal, 12)
             toolbar
+            frameRow
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background { shortcuts }
@@ -158,6 +159,100 @@ struct EditorView: View {
         .accessibilityLabel(item.name)
     }
 
+    /// Backdrop, padding, corners and shadow, as the Windows editor's bottom
+    /// row. With no backdrop the core draws no frame, so the rest dims.
+    private var frameRow: some View {
+        let framed = document.frame.framed
+        return HStack(spacing: 8) {
+            caption("Background")
+            HStack(spacing: 4) {
+                ForEach(EditorBackdrop.all, id: \.self) { backdrop in
+                    backdropButton(backdrop)
+                }
+            }
+            Group {
+                caption("Padding")
+                frameSlider(\.padding, max: EditorFrame.paddingMax)
+                caption("Corners")
+                frameSlider(\.radius, max: EditorFrame.radiusMax)
+                Toggle(String(localized: "Shadow"), isOn: $document.frame.shadow)
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            .opacity(framed ? 1 : 0.4)
+            .disabled(!framed)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 32)
+        .disabled(busy)
+    }
+
+    private func caption(_ key: String.LocalizationValue) -> some View {
+        Text(String(localized: key))
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+            .fixedSize()
+    }
+
+    private func backdropButton(_ backdrop: EditorBackdrop) -> some View {
+        let selected = document.frame.backdrop == backdrop
+        return Button { document.frame.backdrop = backdrop } label: {
+            Group {
+                switch backdrop {
+                case .none:
+                    Text(String(localized: "None"))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(selected ? .primary : .secondary)
+                        .padding(.horizontal, 6)
+                        .frame(height: 18)
+                case .gradient(let index):
+                    let (from, to) = EditorBackdrop.gradients[index]
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(LinearGradient(colors: [from.color, to.color],
+                                             startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .frame(width: 18, height: 18)
+                case .solid:
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(EditorBackdrop.solidColor.color)
+                        .frame(width: 18, height: 18)
+                }
+            }
+            .overlay(RoundedRectangle(cornerRadius: 5)
+                .strokeBorder(selected ? Color.accentColor : .white.opacity(0.25), lineWidth: selected ? 2 : 1))
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .help(backdropName(backdrop))
+        .accessibilityLabel(backdropName(backdrop))
+    }
+
+    private func backdropName(_ backdrop: EditorBackdrop) -> String {
+        switch backdrop {
+        case .none: String(localized: "None")
+        case .gradient(let index): String(localized: "Gradient \(index + 1)")
+        case .solid: String(localized: "Solid")
+        }
+    }
+
+    /// A 0...max whole-pixel slider and its value.
+    private func frameSlider(_ key: WritableKeyPath<EditorFrame, Int>, max: Int) -> some View {
+        HStack(spacing: 4) {
+            Slider(value: Binding(get: { Double(document.frame[keyPath: key]) },
+                                  set: { document.frame[keyPath: key] = Int($0.rounded()) }),
+                   in: 0...Double(max))
+                .controlSize(.mini)
+                .frame(width: 90)
+            Text("\(document.frame[keyPath: key])")
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 26, alignment: .leading)
+        }
+    }
+
     /// Real but invisible buttons: a hidden button takes no keyboard shortcut.
     private var shortcuts: some View {
         ZStack {
@@ -174,13 +269,15 @@ struct EditorView: View {
     // MARK: canvas
 
     /// Image-to-view mapping: the picture fitted and centred, never shown
-    /// larger than one image pixel per screen pixel.
+    /// larger than one image pixel per screen pixel. A frame's padding is
+    /// part of what is fitted, so the preview shows the export's margins.
     private func fit(_ area: CGSize) -> (scale: Double, origin: CGPoint) {
         let pixels = document.imageSize
         guard pixels.width > 0, pixels.height > 0 else { return (1, .zero) }
-        let scale = min(1 / max(1, displayScale), min(area.width / pixels.width, area.height / pixels.height))
-        return (scale, CGPoint(x: (area.width - pixels.width * scale) / 2,
-                               y: (area.height - pixels.height * scale) / 2))
+        let bounds = CGRect(origin: .zero, size: pixels).union(document.framedRect)
+        let scale = min(1 / max(1, displayScale), min(area.width / bounds.width, area.height / bounds.height))
+        return (scale, CGPoint(x: (area.width - bounds.width * scale) / 2 - bounds.minX * scale,
+                               y: (area.height - bounds.height * scale) / 2 - bounds.minY * scale))
     }
 
     private func canvas(in area: CGSize) -> some View {
@@ -192,12 +289,26 @@ struct EditorView: View {
             Canvas { context, _ in
                 let frame = CGRect(origin: origin, size: CGSize(width: document.imageSize.width * scale,
                                                                  height: document.imageSize.height * scale))
-                context.draw(resolved, in: frame)
+                drawFrame(in: &context, frame: frame, toView: toView, scale: scale)
+                // Framed with a settled crop: the picture is what the export
+                // keeps, the cropped part inside rounded corners, so the
+                // backdrop shows round it. The crop tool still sees it all.
+                let kept = document.frame.framed && draft.crop == nil && tool != .crop ? document.crop : nil
+                let content = kept.map {
+                    CGRect(origin: toView($0.origin), size: CGSize(width: $0.width * scale, height: $0.height * scale))
+                } ?? frame
+                let shape = document.frame.framed
+                    ? Path(roundedRect: content, cornerRadius: Double(document.frame.effectiveRadius) * scale,
+                           style: .circular)
+                    : Path(frame)
+                var plate = context
+                plate.clip(to: shape)
+                plate.draw(resolved, in: frame)
                 var marks = document.marks
                 if let mark = draft.mark { marks.append(mark) }
                 let order = paintOrder(marks)
                 var picture = context
-                picture.clip(to: Path(frame))
+                picture.clip(to: shape)
                 for (step, index) in order.enumerated() {
                     let below = order[..<step].map { marks[$0] }
                     draw(marks[index], below: below, in: &picture, toView: toView, scale: scale,
@@ -210,7 +321,7 @@ struct EditorView: View {
                     context.stroke(Path(rect.insetBy(dx: -3, dy: -3)), with: .color(.accentColor),
                                    style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
                 }
-                if let crop = draft.crop ?? document.crop {
+                if kept == nil, let crop = draft.crop ?? document.crop {
                     let rect = CGRect(origin: toView(crop.origin),
                                       size: CGSize(width: crop.width * scale, height: crop.height * scale))
                     var outside = Path(frame)
@@ -246,6 +357,40 @@ struct EditorView: View {
         .focusEffectDisabled()
         .focused($canvasFocused)
         .onKeyPress(phases: .down) { press in key(press) }
+    }
+
+    /// The backdrop and shadow the core will frame the export with, under
+    /// the picture. `frame` is the whole image in view points.
+    private func drawFrame(in context: inout GraphicsContext, frame: CGRect,
+                           toView: (CGPoint) -> CGPoint, scale: Double) {
+        let settings = document.frame
+        guard settings.framed else { return }
+        let outer = document.framedRect
+        let rect = CGRect(origin: toView(outer.origin),
+                          size: CGSize(width: outer.width * scale, height: outer.height * scale))
+        switch settings.backdrop {
+        case .none:
+            return
+        case .gradient(let index):
+            let (from, to) = EditorBackdrop.gradients[index % EditorBackdrop.gradients.count]
+            context.fill(Path(rect), with: .linearGradient(Gradient(colors: [from.color, to.color]),
+                                                           startPoint: rect.origin,
+                                                           endPoint: CGPoint(x: rect.maxX, y: rect.maxY)))
+        case .solid:
+            context.fill(Path(rect), with: .color(EditorBackdrop.solidColor.color))
+        }
+        let pad = Double(settings.effectivePadding)
+        guard settings.shadow, pad > 0 else { return }
+        // As the core draws it: the shape moved down pad/6, blurred by about pad/4, 35% black.
+        let content = document.crop.map {
+            CGRect(origin: toView($0.origin), size: CGSize(width: $0.width * scale, height: $0.height * scale))
+        } ?? frame
+        let corner = Double(settings.effectiveRadius) * scale
+        context.drawLayer { layer in
+            layer.addFilter(.shadow(color: .black.opacity(0.35), radius: max(1, (pad / 4).rounded(.down)) * scale,
+                                    x: 0, y: (pad / 6).rounded() * scale))
+            layer.fill(Path(roundedRect: content, cornerRadius: corner, style: .circular), with: .color(.black))
+        }
     }
 
     /// The core's draw order: Spotlight dims first, under every other mark;

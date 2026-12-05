@@ -39,7 +39,7 @@ use crate::controller::AppController;
 use crate::i18n::t;
 use crate::icons::Icon;
 use crate::motion;
-use crate::platform::{move_to_trash, open_path, reveal_path, shortcut_label};
+use crate::platform::{open_path, reveal_path, shortcut_label};
 use crate::preview::{self, PreviewEvent};
 use crate::settings_view::command_name;
 use crate::theme;
@@ -569,7 +569,7 @@ impl GalleryView {
             if self.leaving.contains(&path) {
                 continue;
             }
-            if let Err(error) = move_to_trash(&path) {
+            if let Err(error) = crate::trash::trash_capture(&path, cx) {
                 tracing::error!(%error, path = %path.display(), "delete capture");
                 continue;
             }

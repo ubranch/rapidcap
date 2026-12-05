@@ -9,8 +9,9 @@ use gpui::{
     WindowOptions, actions, div, img, point, prelude::*, px, size,
 };
 use rapidcap_capture::{
-    CaptureCommand, CaptureKind, CaptureState, CaptureTarget, FrozenScreen, PhysicalRegion,
-    hold_frozen, release_frozen,
+    CaptureCommand, CaptureKind, CaptureState, CaptureTarget, DEFAULT_THRESHOLD, FrozenScreen,
+    PhysicalRegion, PixelGrid, distance_label, hold_frozen, measure_edges, release_frozen,
+    size_label,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -20,8 +21,8 @@ use crate::{
     icons::Icon,
     motion,
     platform::{
-        exclude_from_capture, monitor_containing, monitor_under_cursor, place_window,
-        remembered_region, virtual_screen,
+        exclude_from_capture, monitor_containing, monitor_under_cursor, remembered_region,
+        virtual_screen,
         window_rects::{self, WindowRect},
     },
     theme,
@@ -75,9 +76,108 @@ pub struct RegionOverlay {
     windows: Vec<WindowRect>,
     focus_handle: FocusHandle,
     _selection_ended: Subscription,
+    /// Set once the overlay has started closing, so the cancel/commit path
+    /// and the state observer cannot both close it.
+    closing: bool,
+}
+
+/// One ruler reading, physical virtual-screen pixels.
+struct Measured {
+    /// The crosshair (lines) or the drag start (box): picks the display.
+    at: (i32, i32),
+    /// Top-left and one-past bottom-right.
+    min: (i32, i32),
+    max: (i32, i32),
+    size: (u32, u32),
+    /// Hover lines rather than a dragged box.
+    lines: bool,
 }
 
 impl RegionOverlay {
+    /// What the ruler measures right now, in virtual-screen physical pixels:
+    /// the dragged box, else the same-coloured run through the crosshair.
+    fn measure(&self, window: &Window) -> Option<Measured> {
+        let scale_factor = window.scale_factor();
+        if let Some((start, current)) = self.start.zip(self.current) {
+            let a = physical_point(start, &self.monitor, scale_factor);
+            let b = physical_point(current, &self.monitor, scale_factor);
+            return Some(Measured {
+                at: a,
+                min: (a.0.min(b.0), a.1.min(b.1)),
+                max: (a.0.max(b.0), a.1.max(b.1)),
+                size: (a.0.abs_diff(b.0), a.1.abs_diff(b.1)),
+                lines: false,
+            });
+        }
+        let frozen = self.frozen.as_ref()?;
+        let (x, y) = physical_point(self.pointer_or_mouse(window), &self.monitor, scale_factor);
+        let frame = &frozen.screen.frame;
+        let grid = PixelGrid {
+            bytes: &frame.bytes,
+            width: frame.width,
+            height: frame.height,
+            stride: frame.stride,
+        };
+        let (bx, by) = (frozen.screen.bounds.x, frozen.screen.bounds.y);
+        let lx = u32::try_from(x - bx).ok()?;
+        let ly = u32::try_from(y - by).ok()?;
+        let edges = measure_edges(&grid, lx, ly, DEFAULT_THRESHOLD, window.modifiers().shift)?;
+        // Lines run edge to edge, one pixel past the last matching one.
+        Some(Measured {
+            at: (x, y),
+            min: (bx + edges.left as i32, by + edges.top as i32),
+            max: (bx + edges.right as i32 + 1, by + edges.bottom as i32 + 1),
+            size: (edges.width(), edges.height()),
+            lines: true,
+        })
+    }
+
+    /// Ruler mode: the box or the lines through the crosshair, with labels
+    /// clamped to the display under them.
+    fn measure_layer(
+        &mut self,
+        window: &Window,
+        scale_factor: f32,
+        viewport: gpui::Size<Pixels>,
+    ) -> Vec<gpui::AnyElement> {
+        let mut layer = Vec::new();
+        let to_logical = |(x, y): (i32, i32)| {
+            point(
+                px((x - self.monitor.x) as f32 / scale_factor),
+                px((y - self.monitor.y) as f32 / scale_factor),
+            )
+        };
+        if let Some(m) = self.measure(window) {
+            let screen = self.local_display(m.at, scale_factor, viewport);
+            let (w, h) = m.size;
+            let gap = theme::u(MEASURE_LABEL_GAP);
+            if m.lines {
+                let at = to_logical(m.at);
+                let (left, right) = (to_logical((m.min.0, m.at.1)), to_logical((m.max.0, m.at.1)));
+                let (top, bottom) = (to_logical((m.at.0, m.min.1)), to_logical((m.at.0, m.max.1)));
+                layer.extend(ruler_line(left, right));
+                layer.extend(ruler_line(top, bottom));
+                // Off the cursor: width above-right of it, height below-right.
+                let above = point(at.x + gap, at.y - gap - theme::u(MEASURE_PILL_H));
+                let below = point(at.x + gap, at.y + gap);
+                layer.push(ruler_label(distance_label(w), above, screen).into_any_element());
+                layer.push(ruler_label(distance_label(h), below, screen).into_any_element());
+            } else {
+                let rect = Bounds::from_corners(to_logical(m.min), to_logical(m.max));
+                layer.push(ruler_box(rect).into_any_element());
+                let under = point(rect.origin.x, rect.bottom() + gap);
+                layer.push(ruler_label(size_label(w, h), under, screen).into_any_element());
+            }
+        }
+        layer.push(
+            hint_line(t(
+                "Hover to measure · drag for a box · Shift outer · C copy · Esc close",
+            ))
+            .into_any_element(),
+        );
+        layer
+    }
+
     fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -101,12 +201,11 @@ impl RegionOverlay {
         .detach();
         // Any way the selection ends - a cancel, a target picked elsewhere -
         // the overlay goes with it, or it lingers over the screen.
-        let selection_ended =
-            cx.observe_in(&controller, window, |_this, controller, window, cx| {
-                if !matches!(controller.read(cx).state(), CaptureState::Selecting(_)) {
-                    window.remove_window();
-                }
-            });
+        let selection_ended = cx.observe_in(&controller, window, |this, controller, window, cx| {
+            if !matches!(controller.read(cx).state(), CaptureState::Selecting(_)) {
+                this.close(window, cx);
+            }
+        });
         Self {
             controller,
             kind,
@@ -121,10 +220,14 @@ impl RegionOverlay {
             windows,
             focus_handle,
             _selection_ended: selection_ended,
+            closing: false,
         }
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // A press can leave the PopUp window without keyboard focus, and C
+        // then reaches nothing; take it back on every press.
+        self.focus_handle.focus(window, cx);
         self.start = Some(event.position);
         self.current = Some(event.position);
         self.pointer = Some(event.position);
@@ -256,6 +359,16 @@ impl RegionOverlay {
         let Some(start) = self.start else {
             return;
         };
+        if self.kind == CaptureKind::Measure {
+            // The box stays up to read and copy; a click without travel
+            // clears it and goes back to hover measuring.
+            if self.current == Some(start) {
+                self.start = None;
+                self.current = None;
+            }
+            cx.notify();
+            return;
+        }
         let end = match self.current {
             Some(current) if self.nudged => current,
             _ => drag_end(start, event.position, event.modifiers),
@@ -308,7 +421,7 @@ impl RegionOverlay {
         }
         self.controller
             .update(cx, |controller, cx| controller.set_target(target, cx));
-        window.remove_window();
+        self.close(window, cx);
     }
 
     fn cancel(&mut self, _: &CancelSelection, window: &mut Window, cx: &mut Context<Self>) {
@@ -320,6 +433,40 @@ impl RegionOverlay {
         let _ = self.controller.update(cx, |controller, cx| {
             controller.dispatch(CaptureCommand::Cancel, cx)
         });
+        self.close(window, cx);
+    }
+
+    /// Close once, whoever asks first. On Windows the window is hidden from
+    /// the window thread before GPUI removes it: removing the active window
+    /// straight away made Windows deliver its deactivation to a window GPUI
+    /// had already dropped ("window not found").
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.closing, true) {
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(hwnd) = panel_hwnd(window) {
+            crate::platform::hide_window_later(hwnd);
+            let flushed = crate::platform::window_thread_flushed();
+            let handle = gpui::Window::window_handle(window);
+            // App-level, not `spawn_in`: a window-bound task touches the window
+            // to resume, and by then it may be gone. Removed only if it still
+            // exists, so a commit that already tore it down is a no-op.
+            cx.spawn(async move |_this, cx| {
+                let _ = cx
+                    .background_executor()
+                    .spawn(async move { flushed.recv() })
+                    .await;
+                cx.update(|cx| {
+                    if cx.windows().contains(&handle) {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        let _ = cx;
         window.remove_window();
     }
 
@@ -329,6 +476,9 @@ impl RegionOverlay {
 
     /// Enter: the drag in progress, else the whole display under the crosshair.
     fn confirm(&mut self, _: &ConfirmSelection, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kind == CaptureKind::Measure {
+            return;
+        }
         match (self.start, self.current) {
             (Some(start), Some(end)) => self.finish(start, end, window, cx),
             _ => self.capture_monitor(&CaptureMonitor, window, cx),
@@ -338,6 +488,9 @@ impl RegionOverlay {
     /// Space: the whole monitor under the crosshair. Held during a drag it
     /// moves the whole rectangle instead, until it is released.
     fn capture_monitor(&mut self, _: &CaptureMonitor, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kind == CaptureKind::Measure {
+            return;
+        }
         if self.start.is_some() {
             if self.moving_from.is_none() {
                 self.moving_from = Some(window.mouse_position());
@@ -361,7 +514,12 @@ impl RegionOverlay {
     }
 
     /// C: the colour under the crosshair, as `#RRGGBB`, on the clipboard.
+    /// In the ruler: `W x H` of the box, or of the hovered lines.
     fn copy_hex(&mut self, _: &CopyHex, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kind == CaptureKind::Measure {
+            self.copy_measure(window);
+            return;
+        }
         let (x, y) = physical_point(
             self.pointer_or_mouse(window),
             &self.monitor,
@@ -369,6 +527,26 @@ impl RegionOverlay {
         );
         if let Some(hex) = self.frozen.as_ref().and_then(|f| f.screen.hex_at(x, y)) {
             cx.write_to_clipboard(ClipboardItem::new_string(hex));
+        }
+    }
+
+    /// Ruler copy: `W x H` of the box or the hovered lines, measured at key
+    /// time, through the app's own Win32 clipboard writer (the one Copy text
+    /// uses) rather than GPUI's.
+    fn copy_measure(&mut self, window: &Window) {
+        let Some(measured) = self.measure(window) else {
+            tracing::warn!("measure copy: nothing measured under the pointer");
+            return;
+        };
+        let (w, h) = measured.size;
+        if w == 0 && h == 0 {
+            tracing::warn!("measure copy: empty measurement");
+            return;
+        }
+        let text = size_label(w, h);
+        match rapidcap_capture::write_clipboard_text(&text) {
+            Ok(()) => tracing::info!("measure copied {text}"),
+            Err(error) => tracing::warn!(%error, "measure copy: clipboard write failed"),
         }
     }
 
@@ -420,6 +598,34 @@ impl Render for RegionOverlay {
                 .on_action(cx.listener(Self::confirm))
                 .on_action(cx.listener(Self::capture_monitor))
                 .on_action(cx.listener(Self::copy_hex))
+                // The ruler's C also straight from the key: a synthetic or
+                // scancode-less press can carry only `key_char`, which the
+                // "c" binding does not match.
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                    let key = &event.keystroke;
+                    let is_c = key.key.eq_ignore_ascii_case("c")
+                        || key
+                            .key_char
+                            .as_deref()
+                            .is_some_and(|c| c.eq_ignore_ascii_case("c"));
+                    let m = key.modifiers;
+                    if this.kind == CaptureKind::Measure
+                        && is_c
+                        && !(m.control || m.alt || m.platform)
+                    {
+                        tracing::info!(key = %key.key, "measure copy key");
+                        this.copy_measure(window);
+                        cx.stop_propagation();
+                    }
+                }))
+                .on_modifiers_changed(cx.listener(
+                    |this, _: &gpui::ModifiersChangedEvent, _, cx| {
+                        // Shift flips inner/outer edges with the pointer still.
+                        if this.kind == CaptureKind::Measure {
+                            cx.notify();
+                        }
+                    },
+                ))
                 .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, cx| {
                     if event.keystroke.key == "space" && this.moving_from.take().is_some() {
                         cx.notify();
@@ -454,6 +660,9 @@ impl Render for RegionOverlay {
                     .size_full()
                     .object_fit(ObjectFit::Fill),
             );
+        }
+        if self.kind == CaptureKind::Measure {
+            return root.children(self.measure_layer(window, scale_factor, viewport));
         }
 
         // A press with no travel is a window pick, not a region. Ask the same
@@ -807,6 +1016,138 @@ fn size_badge(rect: Bounds<Pixels>, text: String, screen: Bounds<Pixels>) -> gpu
     )
 }
 
+/// Ruler label gap from the line it names, in logical pixels.
+const MEASURE_LABEL_GAP: f32 = 8.0;
+/// Estimated ruler pill size for clamping: 11px mono runs about 7px a glyph.
+const MEASURE_GLYPH_W: f32 = 7.0;
+const MEASURE_PILL_H: f32 = 19.0;
+/// End tick length across a ruler line.
+const MEASURE_TICK: f32 = 7.0;
+/// Pill fill and edge: black 60% over mid-grey, made opaque; the edge keeps
+/// it apart from black content.
+const MEASURE_PILL_BG: u32 = 0x1c1c1c;
+const MEASURE_PILL_EDGE: u32 = 0x5a5a5a;
+
+/// Ruler label: a dark pill (8/3 padding, 11px mono) at `at` (its top-left),
+/// pulled inside `screen`.
+///
+/// Opaque on purpose. A screen capture of this overlay showed every
+/// translucent black fill (60% pill, 70% line outline) missing while opaque
+/// fills drew, so the pill does not depend on alpha to be readable.
+fn ruler_label(text: String, at: Point<Pixels>, screen: Bounds<Pixels>) -> gpui::Div {
+    let size = gpui::size(
+        theme::u(text.chars().count() as f32 * MEASURE_GLYPH_W + 16.0),
+        theme::u(MEASURE_PILL_H),
+    );
+    let at = clamp_into(at, size, screen);
+    div()
+        .absolute()
+        .left(at.x)
+        .top(at.y)
+        .flex_none()
+        .rounded(theme::u(4.0))
+        .bg(gpui::rgb(MEASURE_PILL_BG))
+        .border_1()
+        .border_color(gpui::rgb(MEASURE_PILL_EDGE))
+        .px(theme::u(8.0))
+        .py(theme::u(3.0))
+        .text_color(gpui::white())
+        .text_size(theme::u(11.0))
+        .font_family(theme::MONO)
+        .whitespace_nowrap()
+        .child(text)
+}
+
+/// Top-left that keeps a `size` box fully inside `screen`.
+fn clamp_into(
+    at: Point<Pixels>,
+    size: gpui::Size<Pixels>,
+    screen: Bounds<Pixels>,
+) -> Point<Pixels> {
+    let x = at.x.min(screen.right() - size.width).max(screen.left());
+    let y = at.y.min(screen.bottom() - size.height).max(screen.top());
+    point(x, y)
+}
+
+/// A rectangle of `colour` between two overlay points.
+fn bar(x: Pixels, y: Pixels, w: Pixels, h: Pixels, colour: gpui::Hsla) -> gpui::AnyElement {
+    div()
+        .absolute()
+        .left(x)
+        .top(y)
+        .w(w)
+        .h(h)
+        .bg(colour)
+        .into_any_element()
+}
+
+/// One-pixel accent line on one axis with a one-pixel dark outline and end
+/// ticks, so it reads on light and dark content alike.
+fn ruler_line(from: Point<Pixels>, to: Point<Pixels>) -> Vec<gpui::AnyElement> {
+    let dark: gpui::Hsla = gpui::rgb(0x000000).into();
+    let accent = theme::accent();
+    let (one, three, tick) = (px(1.0), px(3.0), theme::u(MEASURE_TICK));
+    let half = tick / 2.0;
+    if from.y == to.y {
+        let (y, len) = (from.y, to.x - from.x);
+        vec![
+            bar(from.x, y - one, len, three, dark),
+            bar(from.x - one, y - half - one, three, tick + one * 2.0, dark),
+            bar(
+                to.x - one * 2.0,
+                y - half - one,
+                three,
+                tick + one * 2.0,
+                dark,
+            ),
+            bar(from.x, y, len, one, accent),
+            bar(from.x, y - half, one, tick, accent),
+            bar(to.x - one, y - half, one, tick, accent),
+        ]
+    } else {
+        let (x, len) = (from.x, to.y - from.y);
+        vec![
+            bar(x - one, from.y, three, len, dark),
+            bar(x - half - one, from.y - one, tick + one * 2.0, three, dark),
+            bar(
+                x - half - one,
+                to.y - one * 2.0,
+                tick + one * 2.0,
+                three,
+                dark,
+            ),
+            bar(x, from.y, one, len, accent),
+            bar(x - half, from.y, tick, one, accent),
+            bar(x - half, to.y - one, tick, one, accent),
+        ]
+    }
+}
+
+/// Measured box: a one-pixel accent outline with a dark outline both sides.
+fn ruler_box(rect: Bounds<Pixels>) -> gpui::Div {
+    let one = px(1.0);
+    div()
+        .absolute()
+        .left(rect.origin.x - one)
+        .top(rect.origin.y - one)
+        .w(rect.size.width + one * 2.0)
+        .h(rect.size.height + one * 2.0)
+        .border_1()
+        .border_color(gpui::rgba(0x000000b3))
+        .child(
+            div()
+                .size_full()
+                .border_1()
+                .border_color(theme::accent())
+                .child(
+                    div()
+                        .size_full()
+                        .border_1()
+                        .border_color(gpui::rgba(0x000000b3)),
+                ),
+        )
+}
+
 /// Room the size badge needs below its top edge: label text plus padding.
 const BADGE_H: f32 = 26.0;
 
@@ -833,6 +1174,8 @@ pub fn overlay_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("enter", ConfirmSelection, context),
         KeyBinding::new("space", CaptureMonitor, context),
         KeyBinding::new("c", CopyHex, context),
+        // Shift held for outer edges must not block the copy.
+        KeyBinding::new("shift-c", CopyHex, context),
         KeyBinding::new("left", NudgeLeft, context),
         KeyBinding::new("right", NudgeRight, context),
         KeyBinding::new("up", NudgeUp, context),
@@ -941,6 +1284,14 @@ fn set_transitions(hwnd: windows::Win32::Foundation::HWND, on: bool) {
 /// back), every other window - Preview, Editor - shown as it was, unfocused.
 #[cfg(windows)]
 pub(crate) fn reminimize(hidden: &[isize]) {
+    // Off the UI thread: a minimize resizes the panel, and the WM_SIZE it
+    // sends would land inside the App update that froze the screen.
+    let hidden = hidden.to_vec();
+    crate::platform::on_window_thread(move || reminimize_now(&hidden));
+}
+
+#[cfg(windows)]
+fn reminimize_now(hidden: &[isize]) {
     use windows::Win32::{
         Foundation::HWND,
         UI::WindowsAndMessaging::{SW_SHOWMINNOACTIVE, SW_SHOWNA, ShowWindow},
@@ -996,7 +1347,7 @@ fn grab(monitor: &PhysicalRegion) -> Option<Frozen> {
 pub(crate) fn close_region_overlays(cx: &mut App) {
     for handle in cx.windows() {
         if let Some(handle) = handle.downcast::<RegionOverlay>() {
-            let _ = handle.update(cx, |_view, window, _cx| window.remove_window());
+            let _ = handle.update(cx, |view, window, cx| view.close(window, cx));
         }
     }
 }
@@ -1039,7 +1390,7 @@ pub fn open_region_overlay(
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
             focus: true,
-            show: true,
+            show: crate::platform::OPEN_SHOWN,
             kind: WindowKind::PopUp,
             is_movable: false,
             is_resizable: false,
@@ -1063,12 +1414,16 @@ pub fn open_region_overlay(
     // display, and no logical rectangle describes a desktop whose displays run
     // at different scales.
     if let Some(hwnd) = handle.update(cx, |_view, window, _cx| panel_hwnd(window))? {
-        place_window(
+        crate::platform::show_placed(
+            cx,
             hwnd,
-            placement.x,
-            placement.y,
-            placement.width as i32,
-            placement.height as i32,
+            (
+                placement.x,
+                placement.y,
+                placement.width as i32,
+                placement.height as i32,
+            ),
+            true,
         );
         // The screenshot is taken 40ms after this window asks to close, which is
         // a bet on how long the compositor takes to stop drawing it. macOS lost
@@ -1427,6 +1782,7 @@ fn kind_noun(kind: CaptureKind) -> &'static str {
         CaptureKind::ActiveWindowScreenshot => t("window"),
         CaptureKind::Text => t("text"),
         CaptureKind::Pin => t("pin"),
+        CaptureKind::Measure => t("measure"),
     }
 }
 
@@ -1439,6 +1795,7 @@ fn kind_title(kind: CaptureKind) -> &'static str {
         CaptureKind::ActiveWindowScreenshot => t("Window"),
         CaptureKind::Text => t("Text"),
         CaptureKind::Pin => t("Pin"),
+        CaptureKind::Measure => t("Measure"),
     }
 }
 
@@ -1611,7 +1968,7 @@ pub fn open_recording_hud(
             })),
             titlebar: None,
             focus: true,
-            show: true,
+            show: crate::platform::OPEN_SHOWN,
             kind: WindowKind::PopUp,
             is_movable: false,
             is_resizable: false,
@@ -1632,12 +1989,16 @@ pub fn open_recording_hud(
         // Rounded, not truncated. A pill centred at 707.5 truncates to 707 and
         // sits a pixel left of the region it belongs to, which is visible next
         // to a selection rectangle drawn on the exact boundary.
-        place_window(
+        crate::platform::show_placed(
+            cx,
             hwnd,
-            x.round() as i32,
-            y.round() as i32,
-            width.round() as i32,
-            height.round() as i32,
+            (
+                x.round() as i32,
+                y.round() as i32,
+                width.round() as i32,
+                height.round() as i32,
+            ),
+            true,
         );
         // The bar is up for the whole take, over the region being recorded, so
         // without this it is in the file.
@@ -1760,7 +2121,7 @@ fn open_countdown_badge(
             })),
             titlebar: None,
             focus: false,
-            show: true,
+            show: crate::platform::OPEN_SHOWN,
             kind: WindowKind::PopUp,
             is_movable: false,
             is_resizable: false,
@@ -1793,12 +2154,16 @@ fn open_countdown_badge(
         },
     )?;
     if let Some(hwnd) = handle.update(cx, |_view, window, _cx| panel_hwnd(window))? {
-        place_window(
+        crate::platform::show_placed(
+            cx,
             hwnd,
-            x.round() as i32,
-            y.round() as i32,
-            side.round() as i32,
-            side.round() as i32,
+            (
+                x.round() as i32,
+                y.round() as i32,
+                side.round() as i32,
+                side.round() as i32,
+            ),
+            false,
         );
         // Over the region being recorded, so it must stay out of the file.
         exclude_from_capture(hwnd);
@@ -1910,6 +2275,23 @@ mod tests {
     use rapidcap_capture::CaptureKind;
 
     use super::*;
+
+    #[test]
+    fn ruler_labels_stay_on_the_display() {
+        let screen = Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(600.0)));
+        let pill = size(px(60.0), px(19.0));
+        // Above the top edge and past the right edge: pulled back inside.
+        assert_eq!(
+            clamp_into(point(px(780.0), px(-10.0)), pill, screen),
+            point(px(740.0), px(0.0))
+        );
+        assert_eq!(
+            clamp_into(point(px(10.0), px(590.0)), pill, screen),
+            point(px(10.0), px(581.0))
+        );
+        let inside = point(px(100.0), px(100.0));
+        assert_eq!(clamp_into(inside, pill, screen), inside);
+    }
 
     #[test]
     fn local_logical_point_converts_to_monitor_physical_point() {
