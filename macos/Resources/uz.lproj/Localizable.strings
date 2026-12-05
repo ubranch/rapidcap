@@ -169,3 +169,25 @@
 "Not pinned: the picture could not be read" = "Qadalmadi: rasmni o'qib bo'lmadi";
 "Save as…" = "Boshqacha saqlash…";
 "Not copied: the clipboard changed meanwhile" = "Nusxalanmadi: shu orada clipboard o'zgardi";
+
+/* Shottr phase 3: editor */
+"Edit" = "Tahrirlash";
+"Select" = "Tanlash";
+"Pen" = "Qalam";
+"Arrow" = "Strelka";
+"Line" = "Chiziq";
+"Rectangle" = "To'rtburchak";
+"Ellipse" = "Ellips";
+"Text" = "Matn";
+"Blur" = "Xiralashtirish";
+"Highlighter" = "Marker";
+"Step" = "Qadam";
+"Spotlight" = "Yoritish";
+"Crop" = "Kesish";
+"Undo" = "Bekor qilish";
+"Redo" = "Qaytarish";
+"Save" = "Saqlash";
+"Copied" = "Nusxalandi";
+"Saved %@" = "Saqlandi: %@";
+"Failed: %@" = "Xato: %@";
+"The saved picture cannot show: %@" = "Saqlangan rasmda bu belgilar chiqmaydi: %@";

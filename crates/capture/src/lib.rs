@@ -25,8 +25,8 @@ pub use sck::{capture_screenshot, display_scale, ensure_screen_access};
 pub use wgc::capture_screenshot;
 
 pub use annotate::{
-    AnnotateError, Annotation, Backdrop, Beautify, GRADIENTS, Point, Rendered, SOLID, edited_path,
-    render, save_rendered, text_extent,
+    AnnotateError, Annotation, Backdrop, Beautify, GRADIENTS, Point, Rendered, SOLID, crop_bounds,
+    edited_path, render, save_rendered, text_extent,
 };
 pub use clipboard::{
     ClipboardError, add_clipboard_file, write_clipboard, write_clipboard_file,

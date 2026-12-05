@@ -17,6 +17,8 @@ use tiny_skia::{
     Transform,
 };
 
+use serde::{Deserialize, Serialize};
+
 use crate::settings::write_atomic;
 
 /// Side of a pixelate block, in image pixels.
@@ -33,7 +35,7 @@ pub const GRADIENTS: [([u8; 3], [u8; 3]); 4] = [
 /// The one solid backdrop: a light neutral that suits dark and light captures.
 pub const SOLID: [u8; 3] = [0xe5, 0xe7, 0xeb];
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Point {
     pub x: f32,
     pub y: f32,
@@ -45,7 +47,9 @@ impl Point {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// JSON: `{"kind":"arrow","from":{"x":1,"y":2},...}`, colours `[r,g,b]`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Annotation {
     Pen {
         points: Vec<Point>,
@@ -87,6 +91,25 @@ pub enum Annotation {
         a: Point,
         b: Point,
     },
+    /// Straight line with round caps.
+    Line {
+        from: Point,
+        to: Point,
+        color: [u8; 3],
+        width: f32,
+    },
+    /// Numbered badge: filled circle of diameter `size` centred on `at`.
+    Step {
+        at: Point,
+        n: u32,
+        color: [u8; 3],
+        size: f32,
+    },
+    /// Dims everything outside the rect with 50% black.
+    Spotlight {
+        a: Point,
+        b: Point,
+    },
 }
 
 impl Annotation {
@@ -111,6 +134,11 @@ impl Annotation {
             Self::Arrow {
                 from, to, width, ..
             } => span(&[*from, *to], width * 2.5),
+            Self::Line {
+                from, to, width, ..
+            } => span(&[*from, *to], width / 2.0),
+            Self::Step { at, size, .. } => span(&[*at], size / 2.0),
+            Self::Spotlight { a, b } => span(&[*a, *b], 0.0),
             Self::Rect { a, b, width, .. } | Self::Ellipse { a, b, width, .. } => {
                 span(&[*a, *b], width / 2.0)
             }
@@ -132,20 +160,25 @@ impl Annotation {
             Self::Pen { points, .. } | Self::Highlighter { points, .. } => {
                 points.iter_mut().for_each(shift)
             }
-            Self::Arrow { from, to, .. } => {
+            Self::Arrow { from, to, .. } | Self::Line { from, to, .. } => {
                 shift(from);
                 shift(to);
             }
-            Self::Rect { a, b, .. } | Self::Ellipse { a, b, .. } | Self::Pixelate { a, b } => {
+            Self::Rect { a, b, .. }
+            | Self::Ellipse { a, b, .. }
+            | Self::Pixelate { a, b }
+            | Self::Spotlight { a, b } => {
                 shift(a);
                 shift(b);
             }
-            Self::Text { at, .. } => shift(at),
+            Self::Text { at, .. } | Self::Step { at, .. } => shift(at),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// JSON: `{"kind":"none"}` | `{"kind":"gradient","index":n}` | `{"kind":"solid"}`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(from = "BackdropJson", into = "BackdropJson")]
 pub enum Backdrop {
     None,
     /// Index into [`GRADIENTS`].
@@ -153,7 +186,36 @@ pub enum Backdrop {
     Solid,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum BackdropJson {
+    None,
+    Gradient { index: usize },
+    Solid,
+}
+
+impl From<BackdropJson> for Backdrop {
+    fn from(json: BackdropJson) -> Self {
+        match json {
+            BackdropJson::None => Self::None,
+            BackdropJson::Gradient { index } => Self::Gradient(index),
+            BackdropJson::Solid => Self::Solid,
+        }
+    }
+}
+
+impl From<Backdrop> for BackdropJson {
+    fn from(backdrop: Backdrop) -> Self {
+        match backdrop {
+            Backdrop::None => Self::None,
+            Backdrop::Gradient(index) => Self::Gradient { index },
+            Backdrop::Solid => Self::Solid,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Beautify {
     pub backdrop: Backdrop,
     /// 0-128 px around the image.
@@ -161,6 +223,9 @@ pub struct Beautify {
     /// 0-32 px image corner radius.
     pub radius: u32,
     pub shadow: bool,
+    /// Two corners in source pixels; applied after annotations, before the
+    /// frame. Clamped to the image; an empty rect means no crop.
+    pub crop: Option<[Point; 2]>,
 }
 
 impl Default for Beautify {
@@ -170,6 +235,7 @@ impl Default for Beautify {
             padding: 48,
             radius: 12,
             shadow: true,
+            crop: None,
         }
     }
 }
@@ -228,8 +294,16 @@ pub fn render(
     }
     let mut canvas = Pixmap::from_vec(premultiplied, size)
         .ok_or_else(|| AnnotateError("could not allocate canvas".into()))?;
-    for annotation in annotations {
+    // Spotlights dim the image only: every other annotation draws on top,
+    // whatever its place in the list.
+    let (spots, marks): (Vec<_>, Vec<_>) = annotations
+        .iter()
+        .partition(|a| matches!(a, Annotation::Spotlight { .. }));
+    for annotation in spots.into_iter().chain(marks) {
         draw(&mut canvas, annotation, font);
+    }
+    if let Some(cropped) = beautify.crop.and_then(|[a, b]| crop(&canvas, a, b)) {
+        canvas = cropped;
     }
     let framed = frame(canvas, beautify)?;
     Ok(Rendered {
@@ -364,7 +438,76 @@ fn draw(canvas: &mut Pixmap, annotation: &Annotation, font: &[u8]) {
             }
         }
         Annotation::Pixelate { a, b } => pixelate(canvas, *a, *b, PIXEL_BLOCK),
+        Annotation::Line {
+            from,
+            to,
+            color,
+            width,
+        } => {
+            if let Some(path) = polyline(&[*from, *to]) {
+                canvas.stroke_path(&path, &paint(*color), &round_stroke(*width), id, None);
+            }
+        }
+        Annotation::Step { at, n, color, size } => {
+            let radius = (size / 2.0).max(1.0);
+            if let Some(circle) = PathBuilder::from_circle(at.x, at.y, radius) {
+                canvas.fill_path(&circle, &paint(*color), FillRule::Winding, id, None);
+            }
+            let label = n.to_string();
+            let text_size = radius * 1.1;
+            let (w, h) = text_extent(font, &label, text_size);
+            let origin = Point::new(at.x - w / 2.0, at.y - h / 2.0);
+            if let Some(path) = text_path(font, &label, origin, text_size) {
+                let white = paint([255, 255, 255]);
+                canvas.fill_path(&path, &white, FillRule::Winding, id, None);
+                // A thin outline in the same white makes the digits bold.
+                let bold = Stroke {
+                    width: text_size * 0.06,
+                    line_join: LineJoin::Round,
+                    ..Stroke::default()
+                };
+                canvas.stroke_path(&path, &white, &bold, id, None);
+            }
+        }
+        Annotation::Spotlight { a, b } => spotlight(canvas, *a, *b),
     }
+}
+
+/// Darken every pixel outside the rect by half.
+fn spotlight(canvas: &mut Pixmap, a: Point, b: Point) {
+    let full = Rect::from_xywh(0.0, 0.0, canvas.width() as f32, canvas.height() as f32);
+    let (Some(full), Some(hole)) = (full, rect(a, b)) else {
+        return;
+    };
+    let mut builder = PathBuilder::new();
+    builder.push_rect(full);
+    builder.push_rect(hole);
+    let Some(path) = builder.finish() else {
+        return;
+    };
+    let mut dim = Paint::default();
+    dim.set_color_rgba8(0, 0, 0, 128);
+    canvas.fill_path(&path, &dim, FillRule::EvenOdd, Transform::identity(), None);
+}
+
+/// The pixel rect `[left, top, right, bottom]` a crop keeps from a
+/// `width` x `height` image: rounded, clamped, `None` when empty.
+pub fn crop_bounds(crop: [Point; 2], width: u32, height: u32) -> Option<[u32; 4]> {
+    let [a, b] = crop;
+    let (w, h) = (width as f32, height as f32);
+    let x0 = a.x.min(b.x).round().clamp(0.0, w) as u32;
+    let y0 = a.y.min(b.y).round().clamp(0.0, h) as u32;
+    let x1 = a.x.max(b.x).round().clamp(0.0, w) as u32;
+    let y1 = a.y.max(b.y).round().clamp(0.0, h) as u32;
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
+}
+
+/// The `a`-`b` part of `canvas`, clamped to it; `None` when empty.
+fn crop(canvas: &Pixmap, a: Point, b: Point) -> Option<Pixmap> {
+    let [x0, y0, x1, y1] = crop_bounds([a, b], canvas.width(), canvas.height())?;
+    canvas.clone_rect(tiny_skia::IntRect::from_ltrb(
+        x0 as i32, y0 as i32, x1 as i32, y1 as i32,
+    )?)
 }
 
 /// Replace every `block` x `block` cell inside the rect with its average.
@@ -693,6 +836,8 @@ pub fn save_rendered(image: &Rendered, path: &Path) -> Result<(), AnnotateError>
 mod tests {
     use super::*;
 
+    const FONT: &[u8] = include_bytes!("../../desktop/assets/fonts/Inter-SemiBold.ttf");
+
     fn white(w: u32, h: u32) -> Vec<u8> {
         vec![255; (w * h * 4) as usize]
     }
@@ -791,6 +936,7 @@ mod tests {
             padding: 16,
             radius: 8,
             shadow: true,
+            crop: None,
         };
         let r = render(&white(40, 30), 40, 30, &[], &b, &[]).unwrap();
         assert_eq!((r.width, r.height), (72, 62));
@@ -830,5 +976,144 @@ mod tests {
         let back = image::open(&path).unwrap().to_rgba8();
         assert_eq!(back.dimensions(), (3, 2));
         assert!(!path.with_extension("part").exists());
+    }
+
+    #[test]
+    fn line_strokes_between_its_ends() {
+        let shapes = [Annotation::Line {
+            from: Point::new(5.0, 20.0),
+            to: Point::new(35.0, 20.0),
+            color: [255, 0, 0],
+            width: 4.0,
+        }];
+        let r = render(&white(40, 40), 40, 40, &shapes, &Beautify::default(), &[]).unwrap();
+        assert_eq!(px(&r, 20, 20), [255, 0, 0, 255]);
+        // Round cap reaches past the end point.
+        assert_eq!(px(&r, 4, 20), [255, 0, 0, 255]);
+        assert_eq!(px(&r, 20, 10), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn step_fills_a_centred_circle_with_a_white_number() {
+        let shapes = [Annotation::Step {
+            at: Point::new(30.0, 30.0),
+            n: 1,
+            color: [0, 0, 255],
+            size: 40.0,
+        }];
+        let r = render(&white(60, 60), 60, 60, &shapes, &Beautify::default(), FONT).unwrap();
+        assert_eq!(px(&r, 30, 12), [0, 0, 255, 255]);
+        assert_eq!(px(&r, 2, 2), [255, 255, 255, 255]);
+        let whites = (16..44)
+            .flat_map(|y| (16..44).map(move |x| (x, y)))
+            .filter(|&(x, y)| px(&r, x, y) == [255, 255, 255, 255])
+            .count();
+        assert!(whites > 20, "number not drawn: {whites}");
+    }
+
+    #[test]
+    fn spotlight_dims_only_outside() {
+        let shapes = [Annotation::Spotlight {
+            a: Point::new(10.0, 10.0),
+            b: Point::new(30.0, 30.0),
+        }];
+        let r = render(&white(40, 40), 40, 40, &shapes, &Beautify::default(), &[]).unwrap();
+        assert_eq!(px(&r, 20, 20), [255, 255, 255, 255]);
+        let dim = px(&r, 2, 2);
+        assert!((125..=129).contains(&dim[0]), "{dim:?}");
+    }
+
+    #[test]
+    fn spotlight_never_dims_other_annotations() {
+        let line = Annotation::Line {
+            from: Point::new(2.0, 2.0),
+            to: Point::new(8.0, 2.0),
+            color: [255, 0, 0],
+            width: 2.0,
+        };
+        let spot = Annotation::Spotlight {
+            a: Point::new(20.0, 20.0),
+            b: Point::new(30.0, 30.0),
+        };
+        let r = render(
+            &white(40, 40),
+            40,
+            40,
+            &[line, spot],
+            &Beautify::default(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(px(&r, 5, 2), [255, 0, 0, 255]);
+        let dim = px(&r, 35, 35);
+        assert!((125..=129).contains(&dim[0]), "{dim:?}");
+    }
+
+    #[test]
+    fn crop_keeps_annotations_in_source_pixels_and_clamps() {
+        let shapes = [Annotation::Rect {
+            a: Point::new(20.0, 20.0),
+            b: Point::new(30.0, 30.0),
+            color: [255, 0, 0],
+            width: 2.0,
+        }];
+        let b = Beautify {
+            crop: Some([Point::new(20.0, 20.0), Point::new(100.0, 35.0)]),
+            ..Beautify::default()
+        };
+        let r = render(&white(40, 40), 40, 40, &shapes, &b, &[]).unwrap();
+        assert_eq!((r.width, r.height), (20, 15));
+        assert_eq!(px(&r, 0, 5), [255, 0, 0, 255]);
+        let empty = Beautify {
+            crop: Some([Point::new(5.0, 5.0), Point::new(5.0, 9.0)]),
+            ..Beautify::default()
+        };
+        let r = render(&white(40, 40), 40, 40, &[], &empty, &[]).unwrap();
+        assert_eq!((r.width, r.height), (40, 40));
+    }
+
+    #[test]
+    fn serde_round_trips_the_contract() {
+        let shapes = vec![
+            Annotation::Line {
+                from: Point::new(1.0, 2.0),
+                to: Point::new(3.0, 4.0),
+                color: [1, 2, 3],
+                width: 4.0,
+            },
+            Annotation::Step {
+                at: Point::new(5.0, 6.0),
+                n: 2,
+                color: [255, 0, 0],
+                size: 28.0,
+            },
+            Annotation::Spotlight {
+                a: Point::new(0.0, 0.0),
+                b: Point::new(9.0, 9.0),
+            },
+        ];
+        let json = serde_json::to_string(&shapes).unwrap();
+        assert!(
+            json.starts_with(r#"[{"kind":"line","from":{"x":1.0,"y":2.0}"#),
+            "{json}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Vec<Annotation>>(&json).unwrap(),
+            shapes
+        );
+        let b = Beautify {
+            backdrop: Backdrop::Gradient(2),
+            crop: Some([Point::new(1.0, 1.0), Point::new(8.0, 8.0)]),
+            ..Beautify::default()
+        };
+        let json = serde_json::to_string(&b).unwrap();
+        assert!(
+            json.contains(r#""backdrop":{"kind":"gradient","index":2}"#),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<Beautify>(&json).unwrap(), b);
+        let old: Beautify = serde_json::from_str(r#"{"backdrop":{"kind":"solid"}}"#).unwrap();
+        assert_eq!(old.crop, None);
+        assert_eq!(old.backdrop, Backdrop::Solid);
     }
 }

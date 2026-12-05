@@ -87,6 +87,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.onOpen = { [weak self] screen in self?.open(screen) }
         model.onPreview = { [weak self] url in self?.openPreview(url) }
         model.onClosePreview = { [weak self] in self?.preview?.orderOut(nil) }
+        model.onEdit = { [weak self] url in self?.openEditor(url) }
+        model.onCloseEditor = { [weak self] in self?.editor?.orderOut(nil) }
         show()
         if SelfTest.requested { SelfTest.run() }
         if EndToEnd.requested { EndToEnd.run(model) }
@@ -176,6 +178,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.makeFirstResponder(window.contentView)
     }
 
+    /// The annotation editor: one fixed-size glass window, like Settings,
+    /// built on first use and reused for every still.
+    private var editor: NSWindow?
+
+    private func openEditor(_ url: URL) {
+        let window = editor ?? {
+            let made = GlassWindow.make(title: String(localized: "Edit"), size: CGSize(width: 1000, height: 700),
+                                        root: EditorRoot(model: model, metrics: metrics))
+            made.delegate = self
+            made.center()
+            editor = made
+            return made
+        }()
+        window.title = url.lastPathComponent
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
     private func measureTitlebar() {
         guard let close = window.standardWindowButton(.closeButton),
               let zoom = window.standardWindowButton(.zoomButton),
@@ -197,6 +217,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Hidden is not closed: drop the shown capture so a video stops
         // playing and its player is released along with the view.
         if sender === preview { model.previewing = nil }
+        if sender === editor {
+            model.editing = nil
+            model.dropEditingSource()
+        }
         return false
     }
 

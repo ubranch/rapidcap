@@ -70,6 +70,10 @@ pub enum Icon {
     Type,
     Blur,
     Highlighter,
+    Line,
+    Step,
+    Spotlight,
+    Crop,
     Undo,
     Redo,
 }
@@ -181,6 +185,14 @@ impl Icon {
             Self::Blur => {
                 r#"<path d="M12 22a7 7 0 0 0 7-7c0-2-1-3.9-3-5.5s-3.5-4-4-6.5c-.5 2.5-2 4.9-4 6.5S5 13 5 15a7 7 0 0 0 7 7z"/>"#
             }
+            Self::Line => r#"<path d="M5 19 19 5"/>"#,
+            Self::Step => r#"<circle cx="12" cy="12" r="9"/><path d="M10.5 9 12.5 7.5v9"/>"#,
+            Self::Spotlight => {
+                r#"<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="12" cy="12" r="4"/>"#
+            }
+            Self::Crop => {
+                r#"<path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/>"#
+            }
             Self::Highlighter => {
                 r#"<path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/>"#
             }
@@ -254,6 +266,10 @@ impl Icon {
             Self::Type => "icons/type.svg",
             Self::Blur => "icons/blur.svg",
             Self::Highlighter => "icons/highlighter.svg",
+            Self::Line => "icons/line.svg",
+            Self::Step => "icons/step.svg",
+            Self::Spotlight => "icons/spotlight.svg",
+            Self::Crop => "icons/crop.svg",
             Self::Undo => "icons/undo.svg",
             Self::Redo => "icons/redo.svg",
         }
@@ -319,7 +335,7 @@ impl AssetSource for IconAssets {
 
 /// Every icon, in declaration order. The asset source and the tests both walk
 /// this, so a new variant that is not added here fails to resolve at runtime.
-pub const ALL_ICONS: [Icon; 46] = [
+pub const ALL_ICONS: [Icon; 50] = [
     Icon::Region,
     Icon::Window,
     Icon::Video,
@@ -364,6 +380,10 @@ pub const ALL_ICONS: [Icon; 46] = [
     Icon::Type,
     Icon::Blur,
     Icon::Highlighter,
+    Icon::Line,
+    Icon::Step,
+    Icon::Spotlight,
+    Icon::Crop,
     Icon::Undo,
     Icon::Redo,
 ];
@@ -372,7 +392,7 @@ pub const ALL_ICONS: [Icon; 46] = [
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 46] = ALL_ICONS;
+    const ALL: [Icon; 50] = ALL_ICONS;
 
     #[test]
     fn every_icon_is_a_closed_svg_on_the_same_grid() {

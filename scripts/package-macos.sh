@@ -22,9 +22,10 @@
 set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# .cargo/config.toml moves the target directory, so ask Cargo where it is.
-target="$(cd "$repo" && cargo metadata --format-version 1 --no-deps \
-  | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+# .cargo/config.toml points at D: for the Windows PC; on a Mac the build stays
+# in the repo's own (git-ignored) target folder unless the caller says otherwise.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo/target}"
+target="$CARGO_TARGET_DIR"
 
 cargo build --manifest-path "$repo/Cargo.toml" -p rapidcap-ffi --release --locked
 swift build --package-path "$repo/macos" -c release \

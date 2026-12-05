@@ -27,3 +27,13 @@ char *rc_set_last_region(const char *display, int32_t x, int32_t y, uint32_t wid
                          uint32_t height);
 char *rc_copy_file(const char *path);
 char *rc_mux_audio(const char *video, const char *audio, double audio_seconds);
+// Editor: annotations_json is a JSON array of rapidcap_capture::Annotation,
+// beautify_json a Beautify object. rc_render_file writes `out` (null: the
+// core's <stem>-edited.png); rc_render_preview writes a new temp PNG. Both answer
+// {"path": "..."} or {"error": "..."}.
+char *rc_render_file(const char *source, const char *annotations_json, const char *beautify_json, const char *out);
+char *rc_render_preview(const char *source, const char *annotations_json, const char *beautify_json);
+// {"missing": "..."}: characters of text the render font cannot draw.
+char *rc_missing_glyphs(const char *text);
+// {"path": "..."}: where Save writes for `path` (<stem>-edited.png).
+char *rc_edited_path(const char *path);

@@ -15,4 +15,6 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 rapidcap-capture = { path = "../capture" }
+image.workspace = true
 serde_json.workspace = true
+ttf-parser = "0.25.1"

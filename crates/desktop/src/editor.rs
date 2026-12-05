@@ -17,13 +17,13 @@ use std::time::Duration;
 use gpui::{
     App, BorderStyle, Bounds, ClickEvent, Context, Entity, FocusHandle, Global, Hsla, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels,
-    Point as GPoint, Render, RenderImage, SharedString, Window, WindowBounds, WindowHandle,
-    WindowOptions, canvas, div, linear_color_stop, linear_gradient, outline, point, prelude::*, px,
-    size,
+    Point as GPoint, Render, RenderImage, SharedString, TextRun, Window, WindowBounds,
+    WindowHandle, WindowOptions, canvas, div, linear_color_stop, linear_gradient, outline, point,
+    prelude::*, px, size,
 };
 use rapidcap_capture::{
     Annotation, Backdrop, Beautify, CaptureEvent, GRADIENTS, Point, Rendered, SOLID, SavedCapture,
-    edited_path, render, save_rendered, write_clipboard,
+    crop_bounds, edited_path, render, save_rendered, write_clipboard,
 };
 
 use crate::controller::AppController;
@@ -62,6 +62,8 @@ const COLOR_IDS: [&str; 6] = [
 /// Stroke widths in image pixels, and the text size each one picks.
 const STROKES: [f32; 3] = [2.0, 4.0, 8.0];
 const TEXT_SIZES: [f32; 3] = [18.0, 28.0, 44.0];
+/// Step badge diameters, one per stroke size.
+const STEP_SIZES: [f32; 3] = [22.0, 30.0, 42.0];
 const STROKE_IDS: [&str; 3] = ["editor-stroke-0", "editor-stroke-1", "editor-stroke-2"];
 /// Highlighter width as a multiple of the stroke.
 const HIGHLIGHT_K: f32 = 4.0;
@@ -78,10 +80,14 @@ pub enum Tool {
     Text,
     Blur,
     Highlighter,
+    Line,
+    Step,
+    Spotlight,
+    Crop,
 }
 
 impl Tool {
-    const ALL: [Tool; 8] = [
+    const ALL: [Tool; 12] = [
         Tool::Select,
         Tool::Pen,
         Tool::Arrow,
@@ -90,6 +96,10 @@ impl Tool {
         Tool::Text,
         Tool::Blur,
         Tool::Highlighter,
+        Tool::Line,
+        Tool::Step,
+        Tool::Spotlight,
+        Tool::Crop,
     ];
 
     fn label(self) -> &'static str {
@@ -102,6 +112,10 @@ impl Tool {
             Tool::Text => t("Text"),
             Tool::Blur => t("Blur"),
             Tool::Highlighter => t("Highlighter"),
+            Tool::Line => t("Line"),
+            Tool::Step => t("Step"),
+            Tool::Spotlight => t("Spotlight"),
+            Tool::Crop => t("Crop"),
         }
     }
 
@@ -115,6 +129,10 @@ impl Tool {
             Tool::Text => "editor-tool-text",
             Tool::Blur => "editor-tool-blur",
             Tool::Highlighter => "editor-tool-highlighter",
+            Tool::Line => "editor-tool-line",
+            Tool::Step => "editor-tool-step",
+            Tool::Spotlight => "editor-tool-spotlight",
+            Tool::Crop => "editor-tool-crop",
         }
     }
 
@@ -128,6 +146,10 @@ impl Tool {
             Tool::Text => Icon::Type,
             Tool::Blur => Icon::Blur,
             Tool::Highlighter => Icon::Highlighter,
+            Tool::Line => Icon::Line,
+            Tool::Step => Icon::Step,
+            Tool::Spotlight => Icon::Spotlight,
+            Tool::Crop => Icon::Crop,
         }
     }
 
@@ -141,6 +163,10 @@ impl Tool {
             Tool::Text => "t",
             Tool::Blur => "b",
             Tool::Highlighter => "h",
+            Tool::Line => "l",
+            Tool::Step => "n",
+            Tool::Spotlight => "s",
+            Tool::Crop => "c",
         }
     }
 
@@ -254,8 +280,10 @@ pub struct EditorView {
     path: PathBuf,
     source: Arc<image::RgbaImage>,
     shapes: Vec<Annotation>,
-    undo: Vec<Vec<Annotation>>,
-    redo: Vec<Vec<Annotation>>,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    /// A crop rect drawn but not applied yet: Enter applies, Esc drops it.
+    crop_draft: Option<[Point; 2]>,
     tool: Tool,
     color: usize,
     stroke: usize,
@@ -286,6 +314,7 @@ impl EditorView {
             shapes: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
+            crop_draft: None,
             tool: Tool::Arrow,
             color: 0,
             stroke: 1,
@@ -328,6 +357,9 @@ impl EditorView {
         self.editing = None;
         self.drag = None;
         self.status = None;
+        self.crop_draft = None;
+        // Crop belongs to one capture; the frame style carries over.
+        self.beautify.crop = None;
         self.loaded_beautify = self.beautify;
         self.generation = self.generation.wrapping_add(1);
         window.set_window_title(&format!("{} - {}", file_name(path), t("Editor")));
@@ -370,17 +402,31 @@ impl EditorView {
         COLORS[self.color]
     }
 
+    fn snapshot(&self) -> Snapshot {
+        (self.shapes.clone(), self.beautify.crop)
+    }
+
+    fn restore(&mut self, (shapes, crop): Snapshot) -> Snapshot {
+        let current = (
+            std::mem::replace(&mut self.shapes, shapes),
+            self.beautify.crop,
+        );
+        self.beautify.crop = crop;
+        current
+    }
+
     fn checkpoint(&mut self) {
-        self.undo.push(self.shapes.clone());
+        self.undo.push(self.snapshot());
         self.redo.clear();
     }
 
     fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_text(window, cx);
         if let Some(previous) = self.undo.pop() {
-            self.redo
-                .push(std::mem::replace(&mut self.shapes, previous));
+            let current = self.restore(previous);
+            self.redo.push(current);
             self.selected = None;
+            self.crop_draft = None;
             self.refresh(window, cx);
         }
     }
@@ -388,10 +434,55 @@ impl EditorView {
     fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_text(window, cx);
         if let Some(next) = self.redo.pop() {
-            self.undo.push(std::mem::replace(&mut self.shapes, next));
+            let current = self.restore(next);
+            self.undo.push(current);
             self.selected = None;
+            self.crop_draft = None;
             self.refresh(window, cx);
         }
+    }
+
+    /// Crop to the drawn rect, as one undoable step.
+    fn apply_crop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(draft) = self.crop_draft.take() {
+            self.checkpoint();
+            self.beautify.crop = Some(draft);
+            self.refresh(window, cx);
+        }
+    }
+
+    /// Source-pixel position of the shown picture's top-left (non-zero
+    /// after a crop).
+    fn crop_offset(&self) -> Point {
+        self.visible()[0]
+    }
+
+    /// The source-pixel rect the picture shows: the whole image, or the crop.
+    fn visible(&self) -> [Point; 2] {
+        let (w, h) = (self.source.width(), self.source.height());
+        let [x0, y0, x1, y1] = self
+            .beautify
+            .crop
+            .and_then(|crop| crop_bounds(crop, w, h))
+            .unwrap_or([0, 0, w, h]);
+        [
+            Point::new(x0 as f32, y0 as f32),
+            Point::new(x1 as f32, y1 as f32),
+        ]
+    }
+
+    /// `[a, b]` as min/max corners clipped to the visible picture; `None`
+    /// when nothing of it is visible.
+    fn clip_to_visible(&self, [a, b]: [Point; 2]) -> Option<[Point; 2]> {
+        let [lo, hi] = self.visible();
+        let min = Point::new(a.x.min(b.x).max(lo.x), a.y.min(b.y).max(lo.y));
+        let max = Point::new(a.x.max(b.x).min(hi.x), a.y.max(b.y).min(hi.y));
+        (max.x - min.x >= 1.0 && max.y - min.y >= 1.0).then_some([min, max])
+    }
+
+    fn is_visible(&self, at: Point) -> bool {
+        let [lo, hi] = self.visible();
+        at.x >= lo.x && at.x <= hi.x && at.y >= lo.y && at.y <= hi.y
     }
 
     fn delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -408,6 +499,12 @@ impl EditorView {
     fn set_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_text(window, cx);
         self.tool = tool;
+        if tool != Tool::Crop {
+            self.crop_draft = None;
+            self.status = None;
+        } else {
+            self.status = Some(t("Enter crops, Esc cancels").into());
+        }
         if tool != Tool::Select {
             self.selected = None;
         }
@@ -433,14 +530,19 @@ impl EditorView {
         let rendered = self.rendered.as_ref()?;
         let (origin, scale) = fit(self.area.get(), rendered.width, rendered.height);
         let pad = self.beautify.effective_padding() as f32;
+        let offset = self.crop_offset();
         Some(Point::new(
-            f32::from(position.x - origin.x) / scale - pad,
-            f32::from(position.y - origin.y) / scale - pad,
+            f32::from(position.x - origin.x) / scale - pad + offset.x,
+            f32::from(position.y - origin.y) / scale - pad + offset.y,
         ))
     }
 
     fn hit(&self, at: Point) -> Option<usize> {
         const SLOP: f32 = 4.0;
+        // Padding over cropped-away pixels must not pick hidden shapes.
+        if !self.is_visible(at) {
+            return None;
+        }
         self.shapes.iter().rposition(|shape| {
             let (min, max) = shape.bounds(FONT);
             at.x >= min.x - SLOP
@@ -486,6 +588,17 @@ impl EditorView {
                 });
                 self.editing = Some(index);
                 self.selected = Some(index);
+            }
+            Tool::Step => {
+                self.finish_text(window, cx);
+                self.checkpoint();
+                self.shapes.push(Annotation::Step {
+                    at,
+                    n: next_step(&self.shapes),
+                    color: self.color(),
+                    size: STEP_SIZES[self.stroke],
+                });
+                self.refresh(window, cx);
             }
             _ => {
                 self.finish_text(window, cx);
@@ -543,6 +656,10 @@ impl EditorView {
                     self.refresh(window, cx);
                 }
             }
+            Drag::Draw { points } if self.tool == Tool::Crop => {
+                // A new crop can only shrink what is shown.
+                self.crop_draft = crop_rect(&points).and_then(|r| self.clip_to_visible(r));
+            }
             Drag::Draw { points } => {
                 if let Some(shape) = shape_for(self.tool, self.color(), self.stroke, &points) {
                     self.checkpoint();
@@ -593,8 +710,12 @@ impl EditorView {
             "c" if command => self.copy(cx),
             "s" if command => self.save(cx),
             "delete" | "backspace" if !command => self.delete_selected(window, cx),
+            "enter" if self.crop_draft.is_some() => self.apply_crop(window, cx),
             "escape" => {
-                if self.drag.take().is_some() || self.selected.take().is_some() {
+                if self.drag.take().is_some()
+                    || self.crop_draft.take().is_some()
+                    || self.selected.take().is_some()
+                {
                     cx.notify();
                 } else {
                     window.remove_window();
@@ -715,6 +836,28 @@ impl EditorView {
     }
 }
 
+/// Undo entry: the shapes and the crop, the two things the editor undoes.
+type Snapshot = (Vec<Annotation>, Option<[Point; 2]>);
+
+/// Step badges count up from the highest number already placed.
+fn next_step(shapes: &[Annotation]) -> u32 {
+    shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            Annotation::Step { n, .. } => Some(*n),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+        + 1
+}
+
+/// The crop rect a drag draws, or none for a click.
+fn crop_rect(points: &[Point]) -> Option<[Point; 2]> {
+    let (a, b) = (*points.first()?, *points.last()?);
+    ((b.x - a.x).abs() >= 2.0 && (b.y - a.y).abs() >= 2.0).then_some([a, b])
+}
+
 /// The annotation a finished drag makes, or none for a click that drew
 /// nothing (a two-point shape with no size).
 fn shape_for(tool: Tool, color: [u8; 3], stroke: usize, points: &[Point]) -> Option<Annotation> {
@@ -742,6 +885,13 @@ fn shape_for(tool: Tool, color: [u8; 3], stroke: usize, points: &[Point]) -> Opt
         Tool::Rect if sized => Some(Annotation::Rect { a, b, color, width }),
         Tool::Ellipse if sized => Some(Annotation::Ellipse { a, b, color, width }),
         Tool::Blur if sized => Some(Annotation::Pixelate { a, b }),
+        Tool::Line if sized => Some(Annotation::Line {
+            from: a,
+            to: b,
+            color,
+            width,
+        }),
+        Tool::Spotlight if sized => Some(Annotation::Spotlight { a, b }),
         _ => None,
     }
 }
@@ -780,12 +930,16 @@ struct Scene {
     shown: Option<Arc<RenderImage>>,
     size: (u32, u32),
     pad: f32,
+    /// Source-pixel top-left of the shown picture (the crop corner).
+    offset: Point,
+    /// Crop being drawn or awaiting Enter, clipped to the picture.
+    crop: Option<[Point; 2]>,
     live: Option<Annotation>,
     /// Image-pixel boxes to outline: the selection, a moved shape, a blur.
     boxes: Vec<(Point, Point)>,
 }
 
-fn paint_scene(bounds: Bounds<Pixels>, scene: Scene, window: &mut Window) {
+fn paint_scene(bounds: Bounds<Pixels>, scene: Scene, window: &mut Window, cx: &mut App) {
     let Some(image) = scene.shown else {
         return;
     };
@@ -800,8 +954,8 @@ fn paint_scene(bounds: Bounds<Pixels>, scene: Scene, window: &mut Window) {
     let _ = window.paint_image(shown, shown, Default::default(), image, 0, false);
     let map = |p: Point| {
         point(
-            origin.x + px((p.x + scene.pad) * scale),
-            origin.y + px((p.y + scene.pad) * scale),
+            origin.x + px((p.x - scene.offset.x + scene.pad) * scale),
+            origin.y + px((p.y - scene.offset.y + scene.pad) * scale),
         )
     };
     for (a, b) in scene.boxes {
@@ -812,6 +966,16 @@ fn paint_scene(bounds: Bounds<Pixels>, scene: Scene, window: &mut Window) {
             theme::accent(),
             BorderStyle::Dashed,
         ));
+    }
+    if let Some([a, b]) = scene.crop {
+        paint_crop(
+            shown,
+            Bounds::from_corners(map(a), map(b)),
+            a,
+            b,
+            window,
+            cx,
+        );
     }
     let Some(live) = scene.live else {
         return;
@@ -880,8 +1044,83 @@ fn paint_scene(bounds: Bounds<Pixels>, scene: Scene, window: &mut Window) {
                 .collect();
             stroke(&ring, width, hsla(color, 1.0), window);
         }
-        Annotation::Pixelate { .. } | Annotation::Text { .. } => {}
+        Annotation::Line {
+            from,
+            to,
+            color,
+            width,
+        } => stroke(&[from, to], width, hsla(color, 1.0), window),
+        Annotation::Pixelate { .. }
+        | Annotation::Text { .. }
+        | Annotation::Step { .. }
+        | Annotation::Spotlight { .. } => {}
     }
+}
+
+/// Crop preview: dim the picture outside `rect`, frame it in 1px white and
+/// label it with its size in image pixels (`max` - `min`).
+fn paint_crop(
+    shown: Bounds<Pixels>,
+    rect: Bounds<Pixels>,
+    min: Point,
+    max: Point,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let dim = gpui::black().opacity(0.5);
+    let (l, t) = (shown.left(), shown.top());
+    let (r, b) = (shown.right(), shown.bottom());
+    for band in [
+        Bounds::from_corners(point(l, t), point(r, rect.top())),
+        Bounds::from_corners(point(l, rect.bottom()), point(r, b)),
+        Bounds::from_corners(point(l, rect.top()), point(rect.left(), rect.bottom())),
+        Bounds::from_corners(point(rect.right(), rect.top()), point(r, rect.bottom())),
+    ] {
+        if band.size.width > px(0.0) && band.size.height > px(0.0) {
+            window.paint_quad(gpui::fill(band, dim));
+        }
+    }
+    window.paint_quad(outline(rect, gpui::white(), BorderStyle::Solid));
+    let label: SharedString = format!(
+        "{} x {}",
+        (max.x - min.x).round() as u32,
+        (max.y - min.y).round() as u32
+    )
+    .into();
+    let font_size = px(theme::TEXT_CAPTION);
+    let run = TextRun {
+        len: label.len(),
+        font: window.text_style().font(),
+        color: gpui::white(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = window
+        .text_system()
+        .shape_line(label, font_size, &[run], None);
+    let line_height = font_size * 1.4;
+    let (pad_x, pad_y) = (px(6.0), px(2.0));
+    let pill_h = line_height + pad_y * 2.0;
+    // Under the rect when it fits, else inside its top-left corner.
+    let y = if rect.bottom() + px(4.0) + pill_h <= b {
+        rect.bottom() + px(4.0)
+    } else {
+        rect.top() + px(4.0)
+    };
+    let pill = Bounds::new(
+        point(rect.left(), y),
+        size(line.width + pad_x * 2.0, pill_h),
+    );
+    window.paint_quad(gpui::fill(pill, dim).corner_radii(px(4.0)));
+    let _ = line.paint(
+        point(pill.left() + pad_x, pill.top() + pad_y),
+        line_height,
+        gpui::TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
 }
 
 impl EditorView {
@@ -892,15 +1131,18 @@ impl EditorView {
             Some(Drag::Draw { points }) => {
                 live = shape_for(self.tool, self.color(), self.stroke, points).or_else(|| {
                     // Not big enough to keep yet, but still worth showing.
-                    matches!(self.tool, Tool::Arrow | Tool::Rect | Tool::Ellipse).then(|| {
-                        Annotation::Pen {
-                            points: points.clone(),
-                            color: self.color(),
-                            width: STROKES[self.stroke],
-                        }
+                    matches!(
+                        self.tool,
+                        Tool::Arrow | Tool::Rect | Tool::Ellipse | Tool::Line
+                    )
+                    .then(|| Annotation::Pen {
+                        points: points.clone(),
+                        color: self.color(),
+                        width: STROKES[self.stroke],
                     })
                 });
-                if let Some(Annotation::Pixelate { a, b }) = &live {
+                if let Some(Annotation::Pixelate { a, b } | Annotation::Spotlight { a, b }) = &live
+                {
                     boxes.push((*a, *b));
                 }
             }
@@ -925,6 +1167,15 @@ impl EditorView {
                 }
             }
         }
+        let crop = match &self.drag {
+            Some(Drag::Draw { points }) if self.tool == Tool::Crop => {
+                match (points.first(), points.last()) {
+                    (Some(a), Some(b)) => self.clip_to_visible([*a, *b]),
+                    _ => None,
+                }
+            }
+            _ => self.crop_draft,
+        };
         Scene {
             shown: self.shown.clone(),
             size: self
@@ -932,6 +1183,8 @@ impl EditorView {
                 .as_ref()
                 .map_or((1, 1), |r| (r.width, r.height)),
             pad: self.beautify.effective_padding() as f32,
+            offset: self.crop_offset(),
+            crop,
             live,
             boxes,
         }
@@ -1384,7 +1637,9 @@ impl Render for EditorView {
                                         area.set(bounds);
                                         scene
                                     },
-                                    |bounds, scene, window, _| paint_scene(bounds, scene, window),
+                                    |bounds, scene, window, cx| {
+                                        paint_scene(bounds, scene, window, cx)
+                                    },
                                 )
                                 .size_full(),
                             ),
@@ -1417,12 +1672,33 @@ mod tests {
     }
 
     #[test]
+    fn steps_count_up_from_the_highest() {
+        let step = |n| Annotation::Step {
+            at: Point::new(0.0, 0.0),
+            n,
+            color: COLORS[0],
+            size: STEP_SIZES[1],
+        };
+        assert_eq!(next_step(&[]), 1);
+        assert_eq!(next_step(&[step(1), step(5), step(2)]), 6);
+    }
+
+    #[test]
     fn a_click_without_drag_makes_no_box_shape() {
         let p = Point::new(5.0, 5.0);
         let red = COLORS[0];
-        for tool in [Tool::Arrow, Tool::Rect, Tool::Ellipse, Tool::Blur] {
+        for tool in [
+            Tool::Arrow,
+            Tool::Rect,
+            Tool::Ellipse,
+            Tool::Blur,
+            Tool::Line,
+            Tool::Spotlight,
+            Tool::Crop,
+        ] {
             assert_eq!(shape_for(tool, red, 1, &[p, p]), None, "{tool:?}");
         }
+        assert_eq!(crop_rect(&[p, Point::new(40.0, 6.0)]), None);
         assert!(shape_for(Tool::Pen, red, 1, &[p]).is_some());
         let Some(Annotation::Highlighter { width, .. }) =
             shape_for(Tool::Highlighter, red, 1, &[p])

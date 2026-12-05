@@ -179,6 +179,9 @@ private struct Tile: View {
                     Rectangle().fill(.black.opacity(0.35))
                     HStack(spacing: 4) {
                         action("doc.on.doc", String(localized: "Copy")) { try? Core.copyFile(file.url) }
+                        if isStill(file.url) {
+                            action("pencil.tip.crop.circle", String(localized: "Edit")) { model.edit(file.url) }
+                        }
                         action("folder", String(localized: "Show in Finder")) { model.reveal(file.url) }
                         action("trash", String(localized: "Move to Trash")) {
                             guard (try? FileManager.default.trashItem(at: file.url, resultingItemURL: nil)) != nil

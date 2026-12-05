@@ -20,9 +20,10 @@ use std::{
 };
 
 use rapidcap_capture::{
-    AppPaths, CaptureKind, CaptureTarget, FrozenScreen, LastRegion, PhysicalRegion, RawFrame,
-    RecordingSession, Settings, SettingsStore, capture_and_save, encode_gif, ffmpeg_path,
-    hold_frozen, media_duration, microphones, recording_paths, release_frozen, write_clipboard,
+    AnnotateError, Annotation, AppPaths, Beautify, CaptureKind, CaptureTarget, FrozenScreen,
+    LastRegion, PhysicalRegion, RawFrame, RecordingSession, Settings, SettingsStore,
+    capture_and_save, edited_path, encode_gif, ffmpeg_path, hold_frozen, media_duration,
+    microphones, recording_paths, release_frozen, render, save_rendered, write_clipboard,
     write_clipboard_file,
 };
 use serde_json::{Value, json};
@@ -532,6 +533,134 @@ fn mux_audio(video: &Path, audio: &Path, audio_seconds: f64) -> Result<(), Strin
     Ok(())
 }
 
+/// The editor's text font: the same file the Windows editor renders with,
+/// so a saved picture is the same on both platforms.
+const FONT: &[u8] = include_bytes!("../../desktop/assets/fonts/Inter-SemiBold.ttf");
+
+/// Draw `annotations` (JSON array of `Annotation`) over `source`, frame it per
+/// `beautify` (JSON `Beautify`), and write the PNG or JPEG to `out`.
+fn render_to(source: &str, annotations: &str, beautify: &str, out: &Path) -> Result<(), String> {
+    let annotations: Vec<Annotation> = serde_json::from_str(annotations)
+        .map_err(|problem| format!("bad annotations: {problem}"))?;
+    let beautify: Beautify =
+        serde_json::from_str(beautify).map_err(|problem| format!("bad beautify: {problem}"))?;
+    let image = image::open(source)
+        .map_err(|problem| format!("could not read {source}: {problem}"))?
+        .into_rgba8();
+    let (width, height) = image.dimensions();
+    render(image.as_raw(), width, height, &annotations, &beautify, FONT)
+        .and_then(|rendered| save_rendered(&rendered, out))
+        .map_err(|problem: AnnotateError| problem.to_string())
+}
+
+/// The editor's Save. `out` null writes `<stem>-edited.png` beside `source`.
+/// `{"path": "..."}` or an error.
+///
+/// # Safety
+/// Every pointer but `out` is a NUL-terminated string valid for the call;
+/// `out` is null or one too.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_render_file(
+    source: *const c_char,
+    annotations: *const c_char,
+    beautify: *const c_char,
+    out: *const c_char,
+) -> *mut c_char {
+    let (Some(source), Some(annotations), Some(beautify)) = (
+        unsafe { read(source) },
+        unsafe { read(annotations) },
+        unsafe { read(beautify) },
+    ) else {
+        return error("no picture or annotations given");
+    };
+    let out = unsafe { read(out) }.map_or_else(|| edited_path(Path::new(&source)), Into::into);
+    match render_to(&source, &annotations, &beautify, &out) {
+        Ok(()) => into_c(json!({ "path": out })),
+        Err(problem) => error(problem),
+    }
+}
+
+/// `{"path": "..."}`: where the editor's Save writes for `path`.
+///
+/// # Safety
+/// `path` is a NUL-terminated string valid for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_edited_path(path: *const c_char) -> *mut c_char {
+    match unsafe { read(path) } {
+        Some(path) => into_c(json!({ "path": edited_path(Path::new(&path)) })),
+        None => error("no path given"),
+    }
+}
+
+/// Copies made in this process, so two exports never share a temp file.
+static PREVIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The editor's Copy: the same render into a fresh `<temp>/edit-<pid>-<n>.png`,
+/// kept for the clipboard. Needs only the app paths, not a readable
+/// settings file. `{"path": "..."}` or an error.
+///
+/// # Safety
+/// Every pointer is a NUL-terminated string valid for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_render_preview(
+    source: *const c_char,
+    annotations: *const c_char,
+    beautify: *const c_char,
+) -> *mut c_char {
+    let (Some(source), Some(annotations), Some(beautify)) = (
+        unsafe { read(source) },
+        unsafe { read(annotations) },
+        unsafe { read(beautify) },
+    ) else {
+        return error("no picture or annotations given");
+    };
+    let paths = match AppPaths::discover() {
+        Ok(paths) => paths,
+        Err(problem) => return error(problem),
+    };
+    if let Err(problem) = fs::create_dir_all(&paths.temp_dir) {
+        return error(problem);
+    }
+    let n = PREVIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let out = paths
+        .temp_dir
+        .join(format!("edit-{}-{n}.png", std::process::id()));
+    match render_to(&source, &annotations, &beautify, &out) {
+        Ok(()) => into_c(json!({ "path": out })),
+        Err(problem) => error(problem),
+    }
+}
+
+/// Characters of `text` the editor font has no glyph for: the render would
+/// leave them out. Whitespace and control characters are not counted.
+fn missing_glyphs(text: &str) -> String {
+    let Ok(face) = ttf_parser::Face::parse(FONT, 0) else {
+        return String::new();
+    };
+    let mut missing = String::new();
+    for c in text.chars() {
+        if !c.is_whitespace()
+            && !c.is_control()
+            && face.glyph_index(c).is_none()
+            && !missing.contains(c)
+        {
+            missing.push(c);
+        }
+    }
+    missing
+}
+
+/// `{"missing": "..."}`: the characters of `text` a saved picture cannot
+/// show; empty when all of them can.
+///
+/// # Safety
+/// `text` is a NUL-terminated string valid for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_missing_glyphs(text: *const c_char) -> *mut c_char {
+    let text = unsafe { read(text) }.unwrap_or_default();
+    into_c(json!({ "missing": missing_glyphs(&text) }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,5 +717,58 @@ mod tests {
         assert!(take(unsafe { rc_record_stop(ptr::null_mut()) })["error"].is_string());
         assert!(take(unsafe { rc_record_pause(ptr::null_mut()) })["error"].is_string());
         unsafe { rc_record_cancel(ptr::null_mut()) };
+    }
+
+    fn text(value: &str) -> CString {
+        CString::new(value).unwrap()
+    }
+
+    #[test]
+    fn render_file_draws_the_shared_json_and_crops() {
+        let dir = std::env::temp_dir().join(format!("rc-ffi-render-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("shot.png");
+        image::RgbaImage::from_pixel(40, 30, image::Rgba([255, 255, 255, 255]))
+            .save(&source)
+            .unwrap();
+        let marks = text(
+            r#"[{"kind":"rect","a":{"x":2,"y":2},"b":{"x":20,"y":20},"color":[255,0,0],"width":4},
+                {"kind":"step","at":{"x":10,"y":10},"n":1,"color":[0,0,255],"size":12}]"#,
+        );
+        let beautify = text(r#"{"crop":[{"x":0,"y":0},{"x":30,"y":25}]}"#);
+        let src = text(source.to_str().unwrap());
+        let answer = take(unsafe {
+            rc_render_file(src.as_ptr(), marks.as_ptr(), beautify.as_ptr(), ptr::null())
+        });
+        let written = dir.join("shot-edited.png");
+        assert_eq!(answer, json!({ "path": written }));
+        let back = image::open(&written).unwrap().into_rgba8();
+        assert_eq!(back.dimensions(), (30, 25));
+        assert_eq!(back.get_pixel(2, 10).0[..3], [255, 0, 0]);
+        assert_eq!(back.get_pixel(5, 10).0[2], 255, "step disc is blue");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_file_reports_bad_json() {
+        let src = text("/nonexistent.png");
+        let bad = text("[{\"kind\":\"nope\"}]");
+        let empty = text("{}");
+        let answer = take(unsafe {
+            rc_render_file(src.as_ptr(), bad.as_ptr(), empty.as_ptr(), ptr::null())
+        });
+        assert!(
+            answer["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("bad annotations"),
+            "{answer}"
+        );
+    }
+
+    #[test]
+    fn missing_glyphs_names_what_inter_cannot_draw() {
+        assert_eq!(missing_glyphs("Hi, Toshkent! 12"), "");
+        assert_eq!(missing_glyphs("a 漢字漢"), "漢字");
     }
 }

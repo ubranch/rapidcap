@@ -162,6 +162,43 @@ final class AppModel {
         onClosePreview?()
     }
 
+    /// The still open in the editor window, or nil while it is hidden.
+    var editing: URL?
+    /// Shows the editor window; set by the app delegate.
+    @ObservationIgnored var onEdit: ((URL) -> Void)?
+    /// Hides the editor window; set by the app delegate.
+    @ObservationIgnored var onCloseEditor: (() -> Void)?
+
+    /// Opens a still in the annotation editor. Another still replaces the
+    /// open one, and its unsaved marks with it.
+    func edit(_ url: URL) {
+        guard isStill(url) else { return }
+        dropEditingSource()
+        // A private copy of the pixels as opened: Save may write over `url`
+        // itself (an `-edited` file), and a later export must not draw the
+        // marks on top of marks already saved.
+        let copy = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rapidcap-edit-\(UUID().uuidString).\(url.pathExtension)")
+        editingSource = (try? FileManager.default.copyItem(at: url, to: copy)) != nil ? copy : nil
+        guard editingSource != nil else { return }
+        editing = url
+        onEdit?(url)
+    }
+
+    func closeEditor() {
+        editing = nil
+        dropEditingSource()
+        onCloseEditor?()
+    }
+
+    /// The editor's private copy of the open still.
+    var editingSource: URL?
+
+    func dropEditingSource() {
+        if let editingSource { try? FileManager.default.removeItem(at: editingSource) }
+        editingSource = nil
+    }
+
     // MARK: settings
 
     func update(_ change: (inout Settings) -> Void) {
@@ -272,6 +309,10 @@ final class AppModel {
         onSettled = then
         return false
     }
+
+    /// Work Quit waits for, such as an editor export still writing.
+    func beginWork() { unsettled += 1 }
+    func endWork() { settle() }
 
     private func settle() {
         unsettled -= 1

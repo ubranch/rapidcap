@@ -212,6 +212,49 @@ enum Core {
         _ = try check(take(url.path.withCString { rc_copy_file($0) }))
     }
 
+    /// Draw the editor's marks over `source` through the core, the way the
+    /// Windows editor saves, and write the PNG. `out` nil writes the core's
+    /// `<stem>-edited.png` beside the source. Blocks; returns the file.
+    static func render(_ source: URL, document: EditorDocument, to out: URL?) throws -> URL {
+        let marks = try document.annotationsJSON()
+        let beautify = try document.beautifyJSON()
+        let answer = try check(take(source.path.withCString { sourcePath in
+            marks.withCString { marksText in
+                beautify.withCString { beautifyText in
+                    if let out {
+                        out.path.withCString { rc_render_file(sourcePath, marksText, beautifyText, $0) }
+                    } else {
+                        rc_render_file(sourcePath, marksText, beautifyText, nil)
+                    }
+                }
+            }
+        }))
+        return URL(fileURLWithPath: answer["path"] as? String ?? "")
+    }
+
+    /// Where Save writes for `url`: the core's `<stem>-edited.png` beside it.
+    static func editedPath(_ url: URL) throws -> URL {
+        let answer = try check(take(url.path.withCString { rc_edited_path($0) }))
+        return URL(fileURLWithPath: answer["path"] as? String ?? "")
+    }
+
+    /// Characters of `text` the render font cannot draw; empty when none.
+    static func missingGlyphs(_ text: String) -> String {
+        take(text.withCString { rc_missing_glyphs($0) })["missing"] as? String ?? ""
+    }
+
+    /// The same render into a new temporary PNG, for Copy.
+    static func renderPreview(_ source: URL, document: EditorDocument) throws -> URL {
+        let marks = try document.annotationsJSON()
+        let beautify = try document.beautifyJSON()
+        let answer = try check(take(source.path.withCString { sourcePath in
+            marks.withCString { marksText in
+                beautify.withCString { rc_render_preview(sourcePath, marksText, $0) }
+            }
+        }))
+        return URL(fileURLWithPath: answer["path"] as? String ?? "")
+    }
+
     /// Where a recording made outside FFmpeg is written, then filed: the
     /// same temp directory and file name the core gives its own recordings.
     static func recordingPaths(gif: Bool) throws -> (temp: URL, final: URL) {

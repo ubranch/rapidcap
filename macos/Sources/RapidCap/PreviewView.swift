@@ -65,6 +65,8 @@ struct PreviewRoot: View {
                     .keyboardShortcut("c", modifiers: .command)
                 Button(String(localized: "Show in Finder")) { if let url = model.previewing { model.reveal(url) } }
                     .keyboardShortcut("s", modifiers: .command)
+                Button(String(localized: "Edit")) { if let url = model.previewing { model.edit(url) } }
+                    .keyboardShortcut("e", modifiers: [])
             }
             .opacity(0)
             .frame(width: 0, height: 0)
@@ -92,6 +94,7 @@ struct PreviewRoot: View {
             IconButton(symbol: "doc.on.doc", help: String(localized: "Copy")) { _ = copy(url) }
             IconButton(symbol: "folder", help: String(localized: "Show in Finder")) { model.reveal(url) }
             if isStill(url) {
+                IconButton(symbol: "pencil.tip.crop.circle", help: String(localized: "Edit") + " (E)") { model.edit(url) }
                 IconButton(symbol: "text.viewfinder", help: String(localized: "Copy text")) { model.extractText(from: url) }
                 IconButton(symbol: "pin", help: String(localized: "Pin to screen")) { model.pin(url) }
             }
