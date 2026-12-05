@@ -949,6 +949,8 @@ const fn field_id(command: CaptureCommand) -> &'static str {
         CaptureCommand::Cancel => "hotkey-cancel-field",
         CaptureCommand::CaptureDisplay => "hotkey-display-field",
         CaptureCommand::CaptureWindowUnderPointer => "hotkey-pointer-window-field",
+        CaptureCommand::RepeatArea => "hotkey-repeat-area-field",
+        CaptureCommand::SkipCountdown => "hotkey-skip-countdown-field",
         CaptureCommand::Restart => "hotkey-restart-field",
         CaptureCommand::Discard => "hotkey-discard-field",
         CaptureCommand::Stop => "hotkey-stop-field",
@@ -970,6 +972,8 @@ pub(crate) fn command_name(command: CaptureCommand) -> &'static str {
         CaptureCommand::Cancel => t("Cancel"),
         CaptureCommand::CaptureDisplay => t("Screenshot display"),
         CaptureCommand::CaptureWindowUnderPointer => t("Window under pointer"),
+        CaptureCommand::RepeatArea => t("Repeat area"),
+        CaptureCommand::SkipCountdown => t("Start now"),
         CaptureCommand::Restart => t("Restart recording"),
         CaptureCommand::Discard => t("Delete recording"),
         CaptureCommand::Stop => t("Stop recording"),
@@ -988,6 +992,8 @@ pub(crate) fn command_description(command: CaptureCommand) -> &'static str {
         CaptureCommand::CaptureWindowUnderPointer => {
             t("Capture the window under your pointer, with no overlay.")
         }
+        CaptureCommand::RepeatArea => t("Capture the last area again, with no overlay."),
+        CaptureCommand::SkipCountdown => t("Skip the countdown and start recording."),
         CaptureCommand::Restart => t("Discard the take and record the same area again."),
         CaptureCommand::Stop => t("Save the recording. Cancels a countdown."),
         CaptureCommand::Discard => t("Discard the take without saving it."),
@@ -1005,6 +1011,8 @@ const fn command_id(command: CaptureCommand) -> &'static str {
         CaptureCommand::Cancel => "hotkey-cancel",
         CaptureCommand::CaptureDisplay => "hotkey-display",
         CaptureCommand::CaptureWindowUnderPointer => "hotkey-pointer-window",
+        CaptureCommand::RepeatArea => "hotkey-repeat-area",
+        CaptureCommand::SkipCountdown => "hotkey-skip-countdown",
         CaptureCommand::Restart => "hotkey-restart",
         CaptureCommand::Discard => "hotkey-discard",
         CaptureCommand::Stop => "hotkey-stop",
@@ -1221,6 +1229,23 @@ impl SettingsView {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.controller
                         .update(cx, |controller, cx| controller.toggle_copy_to_clipboard(cx));
+                })),
+            )
+            .into_any_element(),
+            controls::row(
+                "settings-esc-copies",
+                t("Esc copies"),
+                Some(t("Esc in the preview copies the capture, then closes").into()),
+            )
+            .child(
+                controls::toggle(
+                    "settings-esc-copies-toggle",
+                    t("Esc copies"),
+                    settings.screenshot.copy_on_esc,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.controller
+                        .update(cx, |controller, cx| controller.toggle_copy_on_esc(cx));
                 })),
             )
             .into_any_element(),

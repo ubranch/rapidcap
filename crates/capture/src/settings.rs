@@ -23,7 +23,9 @@ use windows::{
     core::{GUID, PCWSTR},
 };
 
-pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
+/// Version 2 added `last_region` and `screenshot.copy_on_esc`. Both default
+/// when absent, so a version 1 file loads as is and is stamped 2 at load.
+pub const SETTINGS_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,6 +72,25 @@ pub struct Settings {
     /// not written back, so the next save retires it for good.
     #[serde(default, skip_serializing)]
     pub hotkeys: Retired,
+    /// The last rectangle picked in the region overlay, for "Repeat area".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_region: Option<LastRegion>,
+}
+
+/// A region rectangle tied to the display it was drawn on.
+///
+/// `display` is opaque per platform: the monitor device name on Windows
+/// (`\\.\DISPLAY1`), the `CGDirectDisplayID` in decimal on macOS. `x` and `y`
+/// are display-local physical pixels, so the rectangle survives a display
+/// moving in the arrangement.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LastRegion {
+    pub display: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// A settings key that is parsed and thrown away.
@@ -98,6 +119,7 @@ impl Default for Settings {
                 jpeg_quality: 90,
                 copy_to_clipboard: true,
                 after: ScreenshotAfter::Copy,
+                copy_on_esc: true,
             },
             video: VideoSettings {
                 fps: 30,
@@ -121,6 +143,7 @@ impl Default for Settings {
             show_capture_toast: true,
             shortcuts: BTreeMap::new(),
             hotkeys: Retired,
+            last_region: None,
         }
     }
 }
@@ -146,6 +169,14 @@ pub const DITHERS: [&str; 6] = [
 ];
 
 impl Settings {
+    /// Lift an older file to the current schema. Version 1 only lacks keys
+    /// that default, so the stamp is all that changes.
+    pub fn migrate(&mut self) {
+        if self.schema_version == 1 {
+            self.schema_version = SETTINGS_SCHEMA_VERSION;
+        }
+    }
+
     fn validate(&self) -> Result<(), SettingsError> {
         if self.schema_version != SETTINGS_SCHEMA_VERSION {
             return Err(SettingsError::Invalid(format!(
@@ -218,8 +249,9 @@ impl SettingsStore {
             return Ok(settings);
         }
         let raw = fs::read(&self.file).map_err(SettingsError::io)?;
-        let settings: Settings = serde_json::from_slice(&raw)
+        let mut settings: Settings = serde_json::from_slice(&raw)
             .map_err(|error| SettingsError::Invalid(error.to_string()))?;
+        settings.migrate();
         settings.validate()?;
         Ok(settings)
     }
@@ -277,6 +309,10 @@ pub struct ScreenshotSettings {
     /// the editor existed, which only ever copied.
     #[serde(default)]
     pub after: ScreenshotAfter,
+    /// Whether Esc in the preview copies the capture before closing it.
+    /// Absent reads as on.
+    #[serde(default = "copy_to_clipboard_default")]
+    pub copy_on_esc: bool,
 }
 
 impl ScreenshotSettings {
@@ -532,9 +568,28 @@ mod tests {
             }
         }"#;
 
-        let settings: Settings =
+        let mut settings: Settings =
             serde_json::from_str(stored).expect("a settings file from an earlier build");
+        settings.migrate();
         assert_eq!(settings, Settings::default());
+    }
+
+    #[test]
+    fn last_region_round_trips_and_is_left_out_when_unset() {
+        let written = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(!written.contains("last_region"), "{written}");
+        let settings = Settings {
+            last_region: Some(LastRegion {
+                display: r"\\.\DISPLAY2".into(),
+                x: -4,
+                y: 12,
+                width: 640,
+                height: 480,
+            }),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), settings);
     }
 
     /// And the next save leaves the key behind rather than rewriting it.

@@ -114,6 +114,11 @@ struct SettingsView: View {
                             Toggle("", isOn: bind(\.screenshot.copy_to_clipboard)).toggleStyle(.switch)
                         }
                         divider
+                        row(String(localized: "Esc copies"),
+                            String(localized: "Esc in the preview copies the capture, then closes")) {
+                            Toggle("", isOn: bind(\.screenshot.copy_on_esc)).toggleStyle(.switch)
+                        }
+                        divider
                         row(String(localized: "System audio"), String(localized: "Record what your Mac plays into videos")) {
                             Toggle("", isOn: bind(\.audio.enabled)).toggleStyle(.switch)
                         }
@@ -128,7 +133,7 @@ struct SettingsView: View {
                         ForEach(Array(HotkeyCommand.allCases.enumerated()), id: \.element) { index, command in
                             if index > 0 { divider }
                             row(command.name, Hotkeys.shared.taken.contains(command)
-                                ? String(localized: "Taken by another app – pick another") : nil) {
+                                ? String(localized: "In use by another app") : nil) {
                                 ShortcutField(command: command)
                             }
                         }
@@ -444,7 +449,7 @@ private struct ShortcutField: View {
         }
         stop()
         Hotkeys.shared.set(command, to: chord)
-        if Hotkeys.shared.taken.contains(command) { flash(String(localized: "Taken by another app")) }
+        if Hotkeys.shared.taken.contains(command) { flash(String(localized: "In use by another app")) }
     }
 
     private func flash(_ text: String) {

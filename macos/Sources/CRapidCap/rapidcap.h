@@ -20,5 +20,10 @@ void rc_record_cancel(Recording *recording);
 char *rc_recording_paths(bool gif);
 char *rc_encode_gif(const char *source, const char *gif);
 char *rc_microphones(void);
+char *rc_hold_frozen(const uint8_t *bgra, uint32_t stride, int32_t x, int32_t y,
+                     uint32_t width, uint32_t height);
+void rc_release_frozen(void);
+char *rc_set_last_region(const char *display, int32_t x, int32_t y, uint32_t width,
+                         uint32_t height);
 char *rc_copy_file(const char *path);
 char *rc_mux_audio(const char *video, const char *audio, double audio_seconds);

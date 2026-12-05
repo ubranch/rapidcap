@@ -11,7 +11,7 @@ import Carbon.HIToolbox
 import Observation
 
 enum HotkeyCommand: UInt32, CaseIterable {
-    case region = 1, window, video, gif, pause
+    case region = 1, window, video, gif, pause, fullscreen, repeatRegion
 
     var name: String {
         switch self {
@@ -20,16 +20,21 @@ enum HotkeyCommand: UInt32, CaseIterable {
         case .video: String(localized: "Record video")
         case .gif: String(localized: "Record GIF")
         case .pause: String(localized: "Pause · resume")
+        case .fullscreen: String(localized: "Capture screen")
+        case .repeatRegion: String(localized: "Repeat last region")
         }
     }
 
-    var defaultChord: Chord {
+    /// Nil for the actions with no default: a global ⌘⇧F or ⌘⇧R would take
+    /// a browser's shortcut away, so those are bound only in Settings.
+    var defaultChord: Chord? {
         switch self {
         case .region: Chord(keyCode: UInt32(kVK_ANSI_E), modifiers: UInt32(optionKey), key: "E")
         case .window: Chord(keyCode: UInt32(kVK_ANSI_W), modifiers: UInt32(cmdKey | shiftKey), key: "W")
         case .video: Chord(keyCode: UInt32(kVK_ANSI_Q), modifiers: UInt32(optionKey), key: "Q")
         case .gif: Chord(keyCode: UInt32(kVK_ANSI_G), modifiers: UInt32(cmdKey | shiftKey), key: "G")
         case .pause: Chord(keyCode: UInt32(kVK_ANSI_P), modifiers: UInt32(cmdKey | shiftKey), key: "P")
+        case .fullscreen, .repeatRegion: nil
         }
     }
 }
@@ -137,7 +142,7 @@ final class Hotkeys {
         }
     }
 
-    func label(_ command: HotkeyCommand) -> String { chords[command]?.label ?? "" }
+    func label(_ command: HotkeyCommand) -> String { chords[command]?.label ?? String(localized: "None") }
 
     func start(_ handler: @escaping (HotkeyCommand) -> Void) {
         Self.handler = handler
@@ -150,11 +155,35 @@ final class Hotkeys {
                                   nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
                 if let command = HotkeyCommand(rawValue: id.id) {
                     DispatchQueue.main.async { Hotkeys.handler?(command) }
+                } else if let key = CountdownKey(rawValue: id.id) {
+                    DispatchQueue.main.async { Hotkeys.countdownHandler?(key) }
                 }
                 return noErr
             }, 1, &spec, nil, nil)
         }
         HotkeyCommand.allCases.forEach(register)
+    }
+
+    enum CountdownKey: UInt32 { case start = 100, cancel }
+
+    @ObservationIgnored private static var countdownHandler: ((CountdownKey) -> Void)?
+    @ObservationIgnored private var countdownRefs: [EventHotKeyRef] = []
+
+    /// Return and Esc while the countdown runs: start now, or cancel. Held
+    /// only for those seconds, since bare keys belong to whatever app has
+    /// focus - the countdown HUD never takes the keyboard.
+    func holdCountdownKeys(_ handler: ((CountdownKey) -> Void)?) {
+        countdownRefs.forEach { UnregisterEventHotKey($0) }
+        countdownRefs.removeAll()
+        Self.countdownHandler = handler
+        guard handler != nil else { return }
+        for (code, key) in [(kVK_Return, CountdownKey.start), (kVK_ANSI_KeypadEnter, .start), (kVK_Escape, .cancel)] {
+            var ref: EventHotKeyRef?
+            if RegisterEventHotKey(UInt32(code), 0, EventHotKeyID(signature: OSType(0x5243_4150), id: key.rawValue),
+                                   GetApplicationEventTarget(), 0, &ref) == noErr, let ref {
+                countdownRefs.append(ref)
+            }
+        }
     }
 
     /// Bind a new chord, or `nil` to go back to the default.
@@ -193,7 +222,10 @@ final class Hotkeys {
 
     private func register(_ command: HotkeyCommand) {
         if let ref = refs.removeValue(forKey: command) { UnregisterEventHotKey(ref) }
-        guard let chord = chords[command] else { return }
+        guard let chord = chords[command] else {
+            taken.remove(command)
+            return
+        }
         var ref: EventHotKeyRef?
         let status = RegisterEventHotKey(chord.keyCode, chord.modifiers,
                                          EventHotKeyID(signature: OSType(0x5243_4150), id: command.rawValue),

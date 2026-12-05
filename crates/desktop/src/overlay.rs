@@ -2,11 +2,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    Animation, AnimationExt, App, AppContext as _, Bounds, Context, CursorStyle, Entity,
-    FocusHandle, KeyBinding, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, Pixels, Point, Render, RenderImage, Role, StyledImage as _, Subscription, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, actions,
-    div, img, point, prelude::*, px, size,
+    Animation, AnimationExt, App, AppContext as _, Bounds, ClipboardItem, Context, CursorStyle,
+    Entity, FocusHandle, KeyBinding, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, Pixels, Point, Render, RenderImage, Role, StyledImage as _,
+    Subscription, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
+    WindowOptions, actions, div, img, point, prelude::*, px, size,
 };
 use rapidcap_capture::{
     CaptureCommand, CaptureKind, CaptureState, CaptureTarget, FrozenScreen, PhysicalRegion,
@@ -21,7 +21,7 @@ use crate::{
     motion,
     platform::{
         exclude_from_capture, monitor_containing, monitor_under_cursor, place_window,
-        virtual_screen,
+        remembered_region, virtual_screen,
         window_rects::{self, WindowRect},
     },
     theme,
@@ -41,6 +41,7 @@ actions!(
         JumpRight,
         JumpUp,
         JumpDown,
+        CopyHex,
     ]
 );
 
@@ -65,6 +66,9 @@ pub struct RegionOverlay {
     /// The arrow keys moved the drag's free corner after the last mouse move,
     /// so a release without travel keeps that corner.
     nudged: bool,
+    /// Space held during a drag: the pointer position the whole rectangle
+    /// last moved from, so the drag carries it instead of resizing it.
+    moving_from: Option<Point<Pixels>>,
     hovered: Option<CaptureTarget>,
     frozen: Option<Frozen>,
     /// Top-level windows when the overlay opened, top-most first.
@@ -111,6 +115,7 @@ impl RegionOverlay {
             current: None,
             pointer: None,
             nudged: false,
+            moving_from: None,
             hovered: None,
             frozen,
             windows,
@@ -124,6 +129,7 @@ impl RegionOverlay {
         self.current = Some(event.position);
         self.pointer = Some(event.position);
         self.nudged = false;
+        self.moving_from = None;
         // The arrows may have moved the crosshair off the window the cursor
         // last hovered; the press picks the window under the press.
         self.update_hovered(event.position, window);
@@ -131,7 +137,36 @@ impl RegionOverlay {
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(start) = self.start
+        if let (Some(start), Some(current), Some(from)) =
+            (self.start, self.current, self.moving_from)
+            && event.dragging()
+        {
+            // Clamped so the whole rectangle stays on the virtual screen:
+            // a crop past its edge would come out smaller than drawn.
+            let viewport = window.viewport_size();
+            let clamp = |delta: Pixels, low: Pixels, high: Pixels, limit: Pixels| {
+                delta.max(-low).min(limit - high)
+            };
+            let raw = event.position - from;
+            let delta = point(
+                clamp(
+                    raw.x,
+                    start.x.min(current.x),
+                    start.x.max(current.x),
+                    viewport.width,
+                ),
+                clamp(
+                    raw.y,
+                    start.y.min(current.y),
+                    start.y.max(current.y),
+                    viewport.height,
+                ),
+            );
+            self.start = Some(start + delta);
+            self.current = Some(current + delta);
+            self.pointer = Some(event.position);
+            self.moving_from = Some(from + delta);
+        } else if let Some(start) = self.start
             && event.dragging()
         {
             let end = drag_end(start, event.position, event.modifiers);
@@ -251,6 +286,15 @@ impl RegionOverlay {
     }
 
     fn commit(&mut self, target: CaptureTarget, window: &mut Window, cx: &mut Context<Self>) {
+        // A drawn area is what "Repeat area" shoots next time.
+        if self.kind == CaptureKind::RegionScreenshot
+            && let CaptureTarget::Region(region) = &target
+            && let Some(last) = remembered_region(region)
+        {
+            self.controller.update(cx, |controller, cx| {
+                controller.edit_settings(|settings| settings.last_region = Some(last), cx)
+            });
+        }
         if let Some(frozen) = &self.frozen
             && matches!(
                 self.kind,
@@ -288,8 +332,15 @@ impl RegionOverlay {
         }
     }
 
-    /// Space: the whole monitor under the crosshair.
+    /// Space: the whole monitor under the crosshair. Held during a drag it
+    /// moves the whole rectangle instead, until it is released.
     fn capture_monitor(&mut self, _: &CaptureMonitor, window: &mut Window, cx: &mut Context<Self>) {
+        if self.start.is_some() {
+            if self.moving_from.is_none() {
+                self.moving_from = Some(window.mouse_position());
+            }
+            return;
+        }
         let (x, y) = physical_point(
             self.pointer_or_mouse(window),
             &self.monitor,
@@ -303,6 +354,18 @@ impl RegionOverlay {
         }) {
             Ok((_, region)) => self.commit(CaptureTarget::Region(region), window, cx),
             Err(error) => tracing::warn!(%error, "no monitor under the selection crosshair"),
+        }
+    }
+
+    /// C: the colour under the crosshair, as `#RRGGBB`, on the clipboard.
+    fn copy_hex(&mut self, _: &CopyHex, window: &mut Window, cx: &mut Context<Self>) {
+        let (x, y) = physical_point(
+            self.pointer_or_mouse(window),
+            &self.monitor,
+            window.scale_factor(),
+        );
+        if let Some(hex) = self.frozen.as_ref().and_then(|f| f.screen.hex_at(x, y)) {
+            cx.write_to_clipboard(ClipboardItem::new_string(hex));
         }
     }
 
@@ -353,6 +416,12 @@ impl Render for RegionOverlay {
                 .on_action(cx.listener(Self::cancel))
                 .on_action(cx.listener(Self::confirm))
                 .on_action(cx.listener(Self::capture_monitor))
+                .on_action(cx.listener(Self::copy_hex))
+                .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, cx| {
+                    if event.keystroke.key == "space" && this.moving_from.take().is_some() {
+                        cx.notify();
+                    }
+                }))
                 .on_action(cx.listener(|this, _: &NudgeLeft, w, cx| this.nudge(-1.0, 0.0, w, cx)))
                 .on_action(cx.listener(|this, _: &NudgeRight, w, cx| this.nudge(1.0, 0.0, w, cx)))
                 .on_action(cx.listener(|this, _: &NudgeUp, w, cx| this.nudge(0.0, -1.0, w, cx)))
@@ -460,10 +529,23 @@ impl Render for RegionOverlay {
         let pointer = self.pointer_or_mouse(window);
         let (x, y) = physical_point(pointer, &self.monitor, scale_factor);
         root = root.children(crosshair(pointer, viewport));
-        if let Some(frozen) = &self.frozen {
+        // Window pick has no pixel to aim at: no loupe there.
+        if let Some(frozen) = &self.frozen
+            && self.kind != CaptureKind::ActiveWindowScreenshot
+        {
             // The size has its own badge under the selection; the magnifier
-            // keeps the cursor position, so the two never say the same thing.
-            let readout = format!("X {x}  Y {y}");
+            // keeps the cursor position and colour, so the two never say the
+            // same thing. Coordinates are the display's own pixels.
+            let (left, top) = monitor_containing(&PhysicalRegion {
+                x,
+                y,
+                width: 0,
+                height: 0,
+            })
+            .map(|(_, display)| (display.x, display.y))
+            .unwrap_or((self.monitor.x, self.monitor.y));
+            let hex = frozen.screen.hex_at(x, y).unwrap_or_default();
+            let readout = format!("{}, {}  {hex}", x - left, y - top);
             let screen = self.local_display((x, y), scale_factor, viewport);
             root = root.child(magnifier(&frozen.screen, (x, y), pointer, screen, readout));
         }
@@ -747,6 +829,7 @@ pub fn overlay_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("escape", CancelSelection, context),
         KeyBinding::new("enter", ConfirmSelection, context),
         KeyBinding::new("space", CaptureMonitor, context),
+        KeyBinding::new("c", CopyHex, context),
         KeyBinding::new("left", NudgeLeft, context),
         KeyBinding::new("right", NudgeRight, context),
         KeyBinding::new("up", NudgeUp, context),
@@ -1159,7 +1242,15 @@ impl Render for RecordingHud {
                 cx.notify();
             }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
+                let counting = matches!(
+                    this.controller.read(cx).state(),
+                    CaptureState::Countdown(..)
+                );
+                if event.keystroke.key == "enter" && counting {
+                    let _ = this.controller.update(cx, |controller, cx| {
+                        controller.dispatch(CaptureCommand::SkipCountdown, cx)
+                    });
+                } else if event.keystroke.key == "escape" {
                     if matches!(
                         this.controller.read(cx).state(),
                         CaptureState::Countdown(..)
@@ -1621,13 +1712,13 @@ impl Render for CountdownBadge {
                     .id("countdown-badge")
                     .accessibility_id("rapidcap.countdown-badge")
                     .role(Role::Button)
-                    .aria_label(t("Cancel countdown"))
+                    .aria_label(t("Start now"))
                     .cursor_pointer()
-                    // A click on the number is the quickest way out of a
-                    // countdown the user did not mean to start.
+                    // A click on the number skips the wait; Esc and the HUD's
+                    // stop button are the ways out.
                     .on_click(cx.listener(|this, _, _, cx| {
                         let _ = this.controller.update(cx, |controller, cx| {
-                            controller.dispatch(CaptureCommand::Stop, cx)
+                            controller.dispatch(CaptureCommand::SkipCountdown, cx)
                         });
                     }))
                     .size(theme::u(BADGE))

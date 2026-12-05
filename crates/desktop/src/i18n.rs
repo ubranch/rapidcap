@@ -361,6 +361,23 @@ const UZ: &[(&str, &str)] = &[
     ("Delete recording", "Yozuvni o'chirish"),
     ("Restart?", "Qaytadanmi?"),
     ("Cancel countdown", "Sanashni bekor qilish"),
+    // Shottr phase 1: repeat area, skip countdown, Esc copies.
+    ("Repeat area", "Hududni takrorlash"),
+    ("Start now", "Hozir boshlash"),
+    (
+        "Capture the last area again, with no overlay.",
+        "Oxirgi hududni qayta oladi, belgilashsiz.",
+    ),
+    (
+        "Skip the countdown and start recording.",
+        "Sanashni o'tkazib, yozishni boshlaydi.",
+    ),
+    ("Copy failed: {error}", "Nusxalab bo'lmadi: {error}"),
+    ("Esc copies", "Esc nusxalaydi"),
+    (
+        "Esc in the preview copies the capture, then closes",
+        "Ko'rishda Esc suratni nusxalaydi, keyin yopadi",
+    ),
     ("Recent", "So'nggilar"),
     ("Open library", "Kutubxonani ochish"),
     ("Window under pointer", "Kursor ostidagi oyna"),

@@ -259,3 +259,25 @@ fn the_shipped_defaults_pass_their_own_validation() {
     let (_temp, store) = store();
     assert!(store.save(&Settings::default()).is_ok());
 }
+
+#[test]
+fn a_version_1_file_loads_and_is_stamped_with_the_current_schema() {
+    let (temp, store) = store();
+    write(
+        &temp,
+        r#"{
+            "schema_version": 1,
+            "screenshot": { "png_to_jpeg_threshold_bytes": 2097152, "jpeg_quality": 90 },
+            "video": { "fps": 30, "bitrate": 3000000, "preset": "p7", "tune": "hq" },
+            "audio": { "enabled": true, "bitrate": 128000, "channels": 2 },
+            "gif": { "fps": 15, "palette_stats_mode": "full", "dither": "sierra2_4a" },
+            "countdown_seconds": 5
+        }"#,
+    );
+
+    let settings = store.load().unwrap();
+
+    assert_eq!(settings, Settings::default());
+    assert!(settings.screenshot.copy_on_esc);
+    assert_eq!(settings.last_region, None);
+}

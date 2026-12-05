@@ -11,6 +11,18 @@ struct ScreenshotSettings: Codable, Equatable {
     var png_to_jpeg_threshold_bytes: Int
     var jpeg_quality: Int
     var copy_to_clipboard: Bool
+    /// Esc in the preview copies the picture, then closes.
+    var copy_on_esc: Bool
+}
+
+/// The last region shot, for Repeat area: display-local device pixels on the
+/// display named by `display`, a `CGDirectDisplayID` in decimal.
+struct LastRegion: Codable, Equatable {
+    var display: String
+    var x: Int32
+    var y: Int32
+    var width: UInt32
+    var height: UInt32
 }
 
 struct VideoSettings: Codable, Equatable {
@@ -41,6 +53,7 @@ struct Settings: Codable, Equatable {
     var gif: GifSettings
     var countdown_seconds: Int
     var hide_panel_while_capturing: Bool
+    var last_region: LastRegion?
 
     // `microphone: null` has to be written out, not dropped: the Rust side
     // reads a missing key and a null the same way, but an explicit null keeps
@@ -54,6 +67,7 @@ struct Settings: Codable, Equatable {
         try container.encode(gif, forKey: .gif)
         try container.encode(countdown_seconds, forKey: .countdown_seconds)
         try container.encode(hide_panel_while_capturing, forKey: .hide_panel_while_capturing)
+        try container.encodeIfPresent(last_region, forKey: .last_region)
     }
 }
 
@@ -144,6 +158,25 @@ enum Core {
             path: URL(fileURLWithPath: checked["path"] as? String ?? ""),
             note: (checked["clipboard_error"] as? String).map { String(localized: "not copied: \($0)") }
         )
+    }
+
+    /// Make a still of one display the source of the next screenshot: the
+    /// file then holds exactly the pixels the overlay showed.
+    static func holdFrozen(_ frozen: FrozenDisplay) {
+        frozen.bytes.withUnsafeBytes { raw in
+            let base = raw.bindMemory(to: UInt8.self).baseAddress
+            let rect = frozen.pixels
+            rc_free(rc_hold_frozen(base, UInt32(frozen.stride), rect.x, rect.y, rect.width, rect.height))
+        }
+    }
+
+    static func releaseFrozen() { rc_release_frozen() }
+
+    /// Stores the last region and nothing else; the rest of the file stays.
+    static func setLastRegion(_ region: LastRegion) throws {
+        _ = try check(take(region.display.withCString {
+            rc_set_last_region($0, region.x, region.y, region.width, region.height)
+        }))
     }
 
     /// Put the system-audio track into a finished video, in place.

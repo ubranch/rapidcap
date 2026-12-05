@@ -15,7 +15,7 @@ use std::{
 
 use anyhow::Context as _;
 use gpui::DisplayId;
-use rapidcap_capture::{CaptureTarget, PhysicalRegion};
+use rapidcap_capture::{CaptureTarget, LastRegion, PhysicalRegion};
 use windows::{
     Win32::{
         Foundation::{
@@ -29,12 +29,15 @@ use windows::{
                 DwmGetWindowAttribute, DwmSetWindowAttribute,
             },
             Gdi::{
-                CombineRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, GetMonitorInfoW,
-                HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-                MonitorFromWindow, RGN_DIFF, SetWindowRgn,
+                CombineRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
+                EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+                MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow, RGN_DIFF,
+                SetWindowRgn,
             },
         },
+        System::Com::IDataObject,
         System::LibraryLoader::GetModuleHandleW,
+        System::Ole::{DROPEFFECT_COPY, OleInitialize, OleUninitialize},
         System::Registry::{
             HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
         },
@@ -46,8 +49,9 @@ use windows::{
         UI::{
             HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
             Shell::{
-                FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-                FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW, ShellExecuteW,
+                BHID_DataObject, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI,
+                FOF_SILENT, FOF_WANTNUKEWARNING, IShellItem, SHCreateItemFromParsingName,
+                SHDoDragDrop, SHFILEOPSTRUCTW, SHFileOperationW, ShellExecuteW,
             },
             WindowsAndMessaging::{
                 ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, FindWindowW,
@@ -64,7 +68,7 @@ use windows::{
             },
         },
     },
-    core::{PCWSTR, PWSTR, w},
+    core::{BOOL, PCWSTR, PWSTR, w},
 };
 
 fn window_rect(hwnd: HWND) -> anyhow::Result<RECT> {
@@ -737,6 +741,107 @@ fn monitor_at(point: POINT) -> anyhow::Result<(DisplayId, PhysicalRegion)> {
     ))
 }
 
+/// A monitor's device name (`\\.\DISPLAY1`) and its rectangle.
+fn monitor_named(monitor: HMONITOR) -> Option<(String, PhysicalRegion)> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: `info` is a MONITORINFOEXW with `cbSize` saying so, which is
+    // what tells the call it may write the device name after the base struct.
+    unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo as *mut MONITORINFO) }
+        .ok()
+        .ok()?;
+    let len = info
+        .szDevice
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(info.szDevice.len());
+    let bounds = info.monitorInfo.rcMonitor;
+    Some((
+        String::from_utf16_lossy(&info.szDevice[..len]),
+        PhysicalRegion {
+            x: bounds.left,
+            y: bounds.top,
+            width: (bounds.right - bounds.left) as u32,
+            height: (bounds.bottom - bounds.top) as u32,
+        },
+    ))
+}
+
+/// `region` as "Repeat area" stores it: on the display holding its centre,
+/// in that display's own pixels.
+pub fn remembered_region(region: &PhysicalRegion) -> Option<LastRegion> {
+    let centre = POINT {
+        x: region.x + region.width as i32 / 2,
+        y: region.y + region.height as i32 / 2,
+    };
+    // SAFETY: takes a point by value; NEAREST always returns a monitor.
+    let monitor = unsafe { MonitorFromPoint(centre, MONITOR_DEFAULTTONEAREST) };
+    let (display, bounds) = monitor_named(monitor)?;
+    Some(LastRegion {
+        display,
+        x: region.x - bounds.x,
+        y: region.y - bounds.y,
+        width: region.width,
+        height: region.height,
+    })
+}
+
+/// The stored rectangle back in virtual-screen pixels, if its display is
+/// still attached and still holds the whole rectangle.
+pub fn recall_region(last: &LastRegion) -> Option<PhysicalRegion> {
+    unsafe extern "system" fn collect(
+        monitor: HMONITOR,
+        _: HDC,
+        _: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        // SAFETY: `data` is the `&mut Vec` passed below, alive for the call.
+        let found = unsafe { &mut *(data.0 as *mut Vec<HMONITOR>) };
+        found.push(monitor);
+        true.into()
+    }
+    let mut monitors = Vec::<HMONITOR>::new();
+    // SAFETY: the callback only runs inside this call, while `monitors` lives.
+    unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect),
+            LPARAM(&mut monitors as *mut Vec<HMONITOR> as isize),
+        )
+    }
+    .ok()
+    .ok()?;
+    let named: Vec<(String, PhysicalRegion)> =
+        monitors.into_iter().filter_map(monitor_named).collect();
+    let (_, bounds) = named.iter().find(|(name, _)| *name == last.display)?;
+    let displays: Vec<PhysicalRegion> = named.iter().map(|(_, region)| region.clone()).collect();
+    region_on(last, bounds, &displays)
+}
+
+/// `last` placed relative to its display at `bounds`, or `None` when some of
+/// it would fall off every display: a clipped rectangle would not be the same
+/// pixel size. A rectangle drawn across two displays stays valid while both
+/// are there. Displays never overlap, so covered area adds up exactly.
+fn region_on(
+    last: &LastRegion,
+    bounds: &PhysicalRegion,
+    displays: &[PhysicalRegion],
+) -> Option<PhysicalRegion> {
+    let region = PhysicalRegion {
+        x: bounds.x + last.x,
+        y: bounds.y + last.y,
+        width: last.width,
+        height: last.height,
+    };
+    let covered: u64 = displays
+        .iter()
+        .filter_map(|display| region.intersection(display.clone()))
+        .map(|part| u64::from(part.width) * u64::from(part.height))
+        .sum();
+    (covered == u64::from(region.width) * u64::from(region.height)).then_some(region)
+}
+
 /// The work area (monitor less the taskbar) and DPI scale of the monitor
 /// holding `region`'s centre, or the cursor's monitor without one.
 pub fn work_area(region: Option<&PhysicalRegion>) -> Option<(PhysicalRegion, f32)> {
@@ -837,6 +942,39 @@ pub fn reveal_path(path: &Path) -> anyhow::Result<()> {
         anyhow::bail!("ShellExecuteW failed with code {}", result.0 as isize);
     }
     Ok(())
+}
+
+/// Start a file drag of `path`, as Explorer would: drop it on a chat, a mail
+/// or a folder. The OLE drag loop runs on its own STA thread, so the UI
+/// thread keeps painting (a playing video keeps playing) during the drag.
+pub fn drag_file_out(path: &Path) {
+    let path = path.to_path_buf();
+    thread::spawn(move || {
+        if let Err(error) = drag_on_this_thread(&path) {
+            tracing::warn!(%error, path = %path.display(), "drag capture out");
+        }
+    });
+}
+
+fn drag_on_this_thread(path: &Path) -> anyhow::Result<()> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: OLE is initialised for this thread only and released below;
+    // `wide` is a NUL-terminated path alive for the calls; the COM objects
+    // are reference-counted and dropped before `OleUninitialize`.
+    unsafe {
+        OleInitialize(None).context("OLE for the drag thread")?;
+        let dragged = (|| -> anyhow::Result<()> {
+            let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None)
+                .context("shell item for the capture")?;
+            let data: IDataObject = item
+                .BindToHandler(None, &BHID_DataObject)
+                .context("data object for the capture")?;
+            SHDoDragDrop(None, &data, None, DROPEFFECT_COPY).context("drag the capture out")?;
+            Ok(())
+        })();
+        OleUninitialize();
+        dragged
+    }
 }
 
 /// Delete to the Recycle Bin.
@@ -979,5 +1117,63 @@ mod text_scale_tests {
         assert_eq!(scale_from_percent(0), 1.0);
         assert_eq!(scale_from_percent(50), 1.0);
         assert_eq!(scale_from_percent(10_000), 2.25);
+    }
+}
+
+#[cfg(test)]
+mod repeat_area_tests {
+    use super::{LastRegion, PhysicalRegion, region_on};
+
+    #[test]
+    fn a_remembered_region_lands_on_its_display_or_not_at_all() {
+        let last = LastRegion {
+            display: r"\\.\DISPLAY2".into(),
+            x: 100,
+            y: 50,
+            width: 640,
+            height: 480,
+        };
+        let left = PhysicalRegion {
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        assert_eq!(
+            region_on(&last, &left, std::slice::from_ref(&left)),
+            Some(PhysicalRegion {
+                x: -1820,
+                y: 50,
+                width: 640,
+                height: 480,
+            })
+        );
+        let small = PhysicalRegion {
+            x: 0,
+            y: 0,
+            width: 700,
+            height: 500,
+        };
+        assert_eq!(
+            region_on(&last, &small, std::slice::from_ref(&small)),
+            None,
+            "clipped would change the size"
+        );
+        // Drawn across the seam of two side-by-side displays.
+        let right = PhysicalRegion {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let across = LastRegion {
+            x: 1800,
+            ..last.clone()
+        };
+        assert_eq!(
+            region_on(&across, &left, &[left.clone(), right]).map(|r| (r.x, r.width)),
+            Some((-120, 640))
+        );
+        assert_eq!(region_on(&across, &left, std::slice::from_ref(&left)), None);
     }
 }

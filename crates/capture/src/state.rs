@@ -14,6 +14,11 @@ pub enum CaptureCommand {
     CaptureDisplay,
     /// A screenshot of the window under the pointer, no overlay.
     CaptureWindowUnderPointer,
+    /// Shoot the last region rectangle again on the same display, no overlay.
+    /// With no rectangle, or its display gone, the region overlay opens.
+    RepeatArea,
+    /// End a running countdown now and start recording.
+    SkipCountdown,
     /// Throw the running take away and record the same target again.
     Restart,
     /// Throw the running take away and go back to idle.

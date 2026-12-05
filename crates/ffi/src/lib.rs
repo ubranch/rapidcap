@@ -16,12 +16,14 @@ use std::{
     path::Path,
     process::Command,
     ptr,
+    sync::Arc,
 };
 
 use rapidcap_capture::{
-    AppPaths, CaptureKind, CaptureTarget, PhysicalRegion, RecordingSession, Settings,
-    SettingsStore, capture_and_save, encode_gif, ffmpeg_path, media_duration, microphones,
-    recording_paths, write_clipboard, write_clipboard_file,
+    AppPaths, CaptureKind, CaptureTarget, FrozenScreen, LastRegion, PhysicalRegion, RawFrame,
+    RecordingSession, Settings, SettingsStore, capture_and_save, encode_gif, ffmpeg_path,
+    hold_frozen, media_duration, microphones, recording_paths, release_frozen, write_clipboard,
+    write_clipboard_file,
 };
 use serde_json::{Value, json};
 
@@ -102,15 +104,93 @@ pub unsafe extern "C" fn rc_save_settings(json: *const c_char) -> *mut c_char {
     let Some(text) = (unsafe { read(json) }) else {
         return error("no settings given");
     };
-    let settings: Settings = match serde_json::from_str(&text) {
+    // Whole settings or nothing: a partial object is a caller bug, not a patch.
+    let incoming: Value =
+        match serde_json::from_str::<Settings>(&text).and_then(|_| serde_json::from_str(&text)) {
+            Ok(value) => value,
+            Err(problem) => return error(problem),
+        };
+    let paths = match AppPaths::discover() {
+        Ok(paths) => paths,
+        Err(problem) => return error(problem),
+    };
+    let store = SettingsStore::new(paths.settings_file);
+    // Laid over what is on disk, so keys the Swift structs do not mirror -
+    // shortcuts, the toast, `screenshot.after` - survive a save from the Mac.
+    // A file that does not load is never overwritten: it may be one a newer
+    // version wrote, and the user's settings are in it.
+    let mut merged = match store.load() {
+        Ok(stored) => match serde_json::to_value(&stored) {
+            Ok(value) => value,
+            Err(problem) => return error(problem),
+        },
+        Err(problem) => return error(format!("settings were not saved: {problem}")),
+    };
+    overlay(&mut merged, incoming);
+    let mut settings: Settings = match serde_json::from_value(merged) {
         Ok(settings) => settings,
         Err(problem) => return error(problem),
+    };
+    // A v1 file read before the update comes back as v1; it saves as v2.
+    settings.migrate();
+    match store.save(&settings) {
+        Ok(()) => into_c(json!({})),
+        Err(problem) => error(problem),
+    }
+}
+
+/// `patch`'s keys written into `base`, objects merged key by key.
+fn overlay(base: &mut Value, patch: Value) {
+    match (base, patch) {
+        (Value::Object(base), Value::Object(patch)) => {
+            for (key, value) in patch {
+                match base.get_mut(&key) {
+                    Some(slot) if slot.is_object() && value.is_object() => overlay(slot, value),
+                    _ => {
+                        base.insert(key, value);
+                    }
+                }
+            }
+        }
+        (base, patch) => *base = patch,
+    }
+}
+
+/// Store the last region shot and nothing else: every other setting on disk
+/// stays as it is. Nothing is written when the settings file does not load.
+/// `display` is the platform's display id; the rest are that display's own
+/// pixels.
+///
+/// # Safety
+/// `display` is a NUL-terminated string valid for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_set_last_region(
+    display: *const c_char,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> *mut c_char {
+    let Some(display) = (unsafe { read(display) }) else {
+        return error("no display given");
     };
     let paths = match AppPaths::discover() {
         Ok(paths) => paths,
         Err(problem) => return error(problem),
     };
-    match SettingsStore::new(paths.settings_file).save(&settings) {
+    let store = SettingsStore::new(paths.settings_file);
+    let mut settings = match store.load() {
+        Ok(settings) => settings,
+        Err(problem) => return error(format!("last region not saved: {problem}")),
+    };
+    settings.last_region = Some(LastRegion {
+        display,
+        x,
+        y,
+        width,
+        height,
+    });
+    match store.save(&settings) {
         Ok(()) => into_c(json!({})),
         Err(problem) => error(problem),
     }
@@ -165,6 +245,46 @@ pub unsafe extern "C" fn rc_screenshot(
         "height": saved.height,
         "clipboard_error": clipboard,
     }))
+}
+
+/// Make a still of one display the source of the next screenshot, so the
+/// file holds exactly the pixels the overlay showed. `bgra` is top-down BGRA
+/// rows of `stride` bytes; the bounds are global Core Graphics device pixels,
+/// the same space as `rc_screenshot`. A later `rc_screenshot` whose region
+/// lies outside it captures live.
+///
+/// # Safety
+/// `bgra` points at `stride * height` readable bytes for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_hold_frozen(
+    bgra: *const u8,
+    stride: u32,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> *mut c_char {
+    if bgra.is_null() || width == 0 || height == 0 || u64::from(stride) < u64::from(width) * 4 {
+        return error("the frozen frame is empty or malformed");
+    }
+    let length = stride as usize * height as usize;
+    let bytes = unsafe { std::slice::from_raw_parts(bgra, length) }.to_vec();
+    hold_frozen(Arc::new(FrozenScreen {
+        bounds: region(x, y, width, height),
+        frame: RawFrame {
+            bytes,
+            width,
+            height,
+            stride,
+        },
+    }));
+    into_c(json!({}))
+}
+
+/// Forget the held still: the selection was cancelled.
+#[unsafe(no_mangle)]
+pub extern "C" fn rc_release_frozen() {
+    release_frozen();
 }
 
 /// An FFmpeg recording in progress. Opaque to C.
@@ -421,6 +541,34 @@ mod tests {
             .expect("valid JSON");
         unsafe { rc_free(text) };
         value
+    }
+
+    #[test]
+    fn a_held_still_is_what_the_screenshot_is_cut_from() {
+        // 3x2 BGRA with a padded stride. The loupe reads B,G,R at (1, 0) as
+        // #RRGGBB; the saved RGBA must carry the same three bytes.
+        let mut bgra = [0u8; 16 * 2];
+        bgra[4..8].copy_from_slice(&[0x56, 0x34, 0x12, 255]);
+        let answer = take(unsafe { rc_hold_frozen(bgra.as_ptr(), 16, 100, 50, 3, 2) });
+        assert_eq!(answer, json!({}));
+        let frame =
+            rapidcap_capture::take_frozen_crop(&CaptureTarget::Region(region(101, 50, 2, 2)))
+                .expect("the held still covers the region");
+        assert_eq!(&frame.rgba[..3], &[0x12, 0x34, 0x56]);
+        rc_release_frozen();
+    }
+
+    #[test]
+    fn overlay_keeps_keys_the_patch_does_not_name() {
+        let mut base = json!({ "a": 1, "screenshot": { "after": "copy", "copy_on_esc": true } });
+        overlay(
+            &mut base,
+            json!({ "screenshot": { "copy_on_esc": false }, "b": 2 }),
+        );
+        assert_eq!(
+            base,
+            json!({ "a": 1, "b": 2, "screenshot": { "after": "copy", "copy_on_esc": false } })
+        );
     }
 
     #[test]

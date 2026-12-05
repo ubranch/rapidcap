@@ -86,6 +86,12 @@ struct PanelView: View {
                     if let saved { model.preview(saved) } else { model.openOutput() }
                 }
                 .help(saved.map { String(localized: "Open \($0.path)") } ?? homeRelative(model.paths.capture_root))
+                IconButton(symbol: "display", help: String(localized: "Capture screen")) {
+                    model.trigger(.fullscreen)
+                }
+                IconButton(symbol: "arrow.counterclockwise", help: String(localized: "Repeat last region")) {
+                    model.trigger(.repeatRegion)
+                }
                 Spacer(minLength: 4)
                 StatusWell(model: model)
             }

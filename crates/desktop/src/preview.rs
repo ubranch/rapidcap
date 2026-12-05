@@ -27,15 +27,17 @@ use std::time::{Duration, Instant};
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Global,
     KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels,
-    Render, RenderImage, Role, StyledImage as _, Task, Window, WindowBounds, WindowHandle,
+    Point, Render, RenderImage, Role, StyledImage as _, Task, Window, WindowBounds, WindowHandle,
     WindowOptions, actions, canvas, div, img, prelude::*, px, relative, size,
 };
 
+use rapidcap_capture::{SavedCapture, write_clipboard, write_clipboard_file};
+
 use crate::controls::{action_button, icon_button};
-use crate::gallery::{Kind, copy_capture, reveal_capture};
+use crate::gallery::{Kind, reveal_capture};
 use crate::i18n::t;
 use crate::icons::Icon;
-use crate::platform::{move_to_trash, open_path};
+use crate::platform::{drag_file_out, move_to_trash, open_path};
 use crate::player::{self, Player, Probe};
 use crate::theme;
 use crate::thumbs;
@@ -43,8 +45,24 @@ use crate::window::{custom_titlebar_options, window_titlebar};
 
 actions!(
     rapidcap_preview,
-    [ClosePreview, TogglePlay, TrimIn, TrimOut]
+    [
+        ClosePreview,
+        CopyPreview,
+        RevealPreview,
+        TogglePlay,
+        TrimIn,
+        TrimOut
+    ]
 );
+
+/// How far a press travels before it becomes a file drag, in logical pixels.
+const DRAG_OUT_THRESHOLD: f32 = 4.0;
+
+/// Whether Esc copies the capture before closing: `screenshot.copy_on_esc`,
+/// kept here by main so the preview needs no handle to the controller.
+pub struct EscCopies(pub bool);
+
+impl Global for EscCopies {}
 
 /// The window's first and smallest size, in logical pixels: the Mac preview
 /// window's numbers, so both apps open the same window.
@@ -74,6 +92,8 @@ const TRIM_MIN: Duration = Duration::from_millis(100);
 pub fn key_bindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("escape", ClosePreview, Some("RapidCapPreview")),
+        KeyBinding::new("secondary-c", CopyPreview, Some("RapidCapPreview")),
+        KeyBinding::new("secondary-s", RevealPreview, Some("RapidCapPreview")),
         KeyBinding::new("space", TogglePlay, Some("RapidCapPreview")),
         KeyBinding::new("i", TrimIn, Some("RapidCapPreview")),
         KeyBinding::new("o", TrimOut, Some("RapidCapPreview")),
@@ -138,6 +158,8 @@ pub fn open_preview(
                     trim: None,
                     shown_at: Instant::now(),
                     trim_state: TrimState::Idle,
+                    copy_error: None,
+                    press: None,
                 };
                 view.show(&path, window, cx);
                 view
@@ -170,6 +192,11 @@ pub struct PreviewView {
     /// When the capture went up: where a looping GIF is, for I and O.
     shown_at: Instant,
     trim_state: TrimState,
+    /// Why the last copy failed, shown under the capture until the next one.
+    copy_error: Option<String>,
+    /// Where a press on the capture went down, until it moves far enough to
+    /// become a file drag or is released.
+    press: Option<Point<Pixels>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,6 +280,8 @@ impl PreviewView {
         self.thumb = None;
         self.trim = None;
         self.trim_state = TrimState::Idle;
+        self.copy_error = None;
+        self.press = None;
         self.shown_at = Instant::now();
         self.generation = self.generation.wrapping_add(1);
         window.set_window_title(&file_name(path));
@@ -523,8 +552,61 @@ impl PreviewView {
             cx.notify();
             return;
         }
+        // Esc copies first, so a shot is one Esc away from a paste. A copy
+        // that fails keeps the window up with the reason under the capture.
+        let copies = cx.try_global::<EscCopies>().is_none_or(|copies| copies.0);
+        if copies && !self.copy(cx) {
+            return;
+        }
         self.stop_video(window);
         window.remove_window();
+    }
+
+    /// The file on the clipboard; on failure the reason goes on screen.
+    fn copy(&mut self, cx: &mut Context<Self>) -> bool {
+        // A still goes on as pixels plus the file, so Paint and chat apps
+        // paste the picture; video and GIF go as the file alone.
+        let written = if matches!(self.kind, Some(Kind::Png | Kind::Jpg)) {
+            copy_image(&self.path)
+        } else {
+            write_clipboard_file(&self.path).map_err(|error| error.to_string())
+        };
+        match written {
+            Ok(()) => {
+                self.copy_error = None;
+                cx.notify();
+                true
+            }
+            Err(error) => {
+                tracing::error!(%error, path = %self.path.display(), "copy capture");
+                self.copy_error =
+                    Some(t("Copy failed: {error}").replace("{error}", &error.to_string()));
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    /// A press on the capture that travelled far enough becomes a file drag
+    /// of the saved file. The window stays up whatever the drop does.
+    fn drag_out(&mut self, at: Point<Pixels>) {
+        let Some(from) = self.press else { return };
+        let busy = self.trim.is_some_and(|trim| trim.drag.is_some())
+            || self
+                .video
+                .as_ref()
+                .is_some_and(|video| video.scrub.is_some());
+        if busy {
+            self.press = None;
+            return;
+        }
+        let travel = at - from;
+        if travel.x.abs().max(travel.y.abs()) < px(DRAG_OUT_THRESHOLD) {
+            return;
+        }
+        // The OLE drag loop owns the mouse from here: no release comes back.
+        self.press = None;
+        drag_file_out(&self.path);
     }
 
     /// A GIF has no player to read its length from, so ask FFmpeg for it.
@@ -916,6 +998,12 @@ impl Render for PreviewView {
             .key_context("RapidCapPreview")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::close))
+            .on_action(cx.listener(|this, _: &CopyPreview, _, cx| {
+                this.copy(cx);
+            }))
+            .on_action(cx.listener(|this, _: &RevealPreview, _, _| {
+                reveal_capture(&this.path);
+            }))
             .on_action(cx.listener(|this, _: &TogglePlay, window, cx| {
                 this.toggle_play(window, cx);
             }))
@@ -926,6 +1014,13 @@ impl Render for PreviewView {
                 this.trim_at_playhead(Edge::Out, window, cx);
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if this.press.is_some() {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        this.drag_out(event.position);
+                    } else {
+                        this.press = None;
+                    }
+                }
                 if this.trim.is_some_and(|trim| trim.drag.is_some()) {
                     if event.pressed_button == Some(MouseButton::Left) {
                         this.drag_trim(event.position.x, cx);
@@ -950,6 +1045,7 @@ impl Render for PreviewView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                    this.press = None;
                     if let Some(trim) = this.trim.as_mut()
                         && trim.drag.take().is_some()
                     {
@@ -978,9 +1074,23 @@ impl Render for PreviewView {
                                 .size_full()
                                 .rounded(theme::u(theme::RADIUS))
                                 .overflow_hidden()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event: &MouseDownEvent, _, _| {
+                                        this.press = Some(event.position);
+                                    }),
+                                )
                                 .child(self.content(cx)),
                         ),
                     )
+                    .children(self.copy_error.clone().map(|error| {
+                        div()
+                            .id("preview-copy-error")
+                            .flex_none()
+                            .text_size(theme::u(theme::TEXT_SECONDARY))
+                            .text_color(theme::danger())
+                            .child(error)
+                    }))
                     .children(self.trim_row(cx))
                     .child(
                         div()
@@ -992,7 +1102,9 @@ impl Render for PreviewView {
                                 let view = view.clone();
                                 move |_, _, cx| {
                                     if let Some(view) = view.upgrade() {
-                                        copy_capture(&view.read(cx).path);
+                                        view.update(cx, |this, cx| {
+                                            this.copy(cx);
+                                        });
                                     }
                                 }
                             }))
@@ -1047,6 +1159,21 @@ impl Render for PreviewView {
     }
 }
 
+/// The image's pixels and its file on the clipboard together.
+fn copy_image(path: &Path) -> Result<(), String> {
+    let rgba = image::open(path)
+        .map_err(|error| error.to_string())?
+        .into_rgba8();
+    let (width, height) = rgba.dimensions();
+    write_clipboard(&SavedCapture {
+        path: path.to_path_buf(),
+        rgba: rgba.into_raw(),
+        width,
+        height,
+    })
+    .map_err(|error| error.to_string())
+}
+
 fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -1085,6 +1212,8 @@ mod tests {
         std::fs::write(&first, b"").unwrap();
         std::fs::write(&second, b"").unwrap();
         let thumbs = dir.path().join("thumbs");
+        // The files are not images; Esc copying is covered by hand.
+        cx.update(|cx| cx.set_global(EscCopies(false)));
 
         let a = cx.update(|cx| open_preview(cx, &first, &thumbs)).unwrap();
         let b = cx.update(|cx| open_preview(cx, &second, &thumbs)).unwrap();

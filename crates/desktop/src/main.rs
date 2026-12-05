@@ -87,6 +87,8 @@ enum RecordingControl {
     Resume,
     /// Throw the take away: kill FFmpeg and delete every segment.
     Discard,
+    /// End the countdown early and start the session now.
+    StartNow,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -132,7 +134,17 @@ fn main() -> anyhow::Result<()> {
         bindings.extend(overlay_key_bindings());
         bindings.extend(preview::key_bindings());
         cx.bind_keys(bindings);
+        let settings_copy_on_esc = settings.screenshot.copy_on_esc;
         let controller = cx.new(|_| AppController::new(settings, paths));
+        // The preview reads Esc's setting from a global, kept in step here.
+        cx.set_global(preview::EscCopies(settings_copy_on_esc));
+        cx.observe(&controller, |controller, cx| {
+            let copies = controller.read(cx).settings().screenshot.copy_on_esc;
+            if cx.try_global::<preview::EscCopies>().is_none_or(|global| global.0 != copies) {
+                cx.set_global(preview::EscCopies(copies));
+            }
+        })
+        .detach();
         install_app_menu(cx, &controller);
         editor::install(cx, &controller);
         let recording_stop = Arc::new(Mutex::new(None::<mpsc::Sender<RecordingControl>>));
@@ -193,6 +205,35 @@ fn main() -> anyhow::Result<()> {
                         let _ = sender.send(RecordingControl::Stop);
                     }
                 }
+                CaptureCommand::SkipCountdown => {
+                    if let Some(sender) = recording_stop.lock().unwrap().as_ref() {
+                        let _ = sender.send(RecordingControl::StartNow);
+                    }
+                }
+                // No rectangle yet, or its display is gone: the overlay asks.
+                CaptureCommand::RepeatArea
+                    if matches!(controller.read(cx).state(), CaptureState::Selecting(_))
+                        && controller
+                            .read(cx)
+                            .settings()
+                            .last_region
+                            .as_ref()
+                            .and_then(platform::recall_region)
+                            .is_none() =>
+                {
+                    let _ = main_window.update(cx, |_view, window, _cx| {
+                        window.minimize_window();
+                    });
+                    if let Err(error) = open_region_overlay(cx, controller.clone()) {
+                        tracing::error!(%error, "open region overlay");
+                        let _ = controller.update(cx, |controller, cx| {
+                            controller.dispatch(CaptureCommand::Cancel, cx)
+                        });
+                        let _ = main_window.update(cx, |_view, window, _cx| {
+                            window.activate_window();
+                        });
+                    }
+                }
                 CaptureCommand::TogglePause => {
                     if let Some(sender) = recording_stop.lock().unwrap().as_ref() {
                         let control = if matches!(controller.read(cx).state(), CaptureState::Paused(_)) {
@@ -206,8 +247,11 @@ fn main() -> anyhow::Result<()> {
                 CaptureCommand::ToggleVideo | CaptureCommand::ToggleGif
                     if matches!(controller.read(cx).state(), CaptureState::Idle) =>
                 {
+                    // Only a countdown or a selection ends here, never a
+                    // take. After Start now the session may already be up:
+                    // Discard throws it away instead of saving it.
                     if let Some(sender) = recording_stop.lock().unwrap().take() {
-                        let _ = sender.send(RecordingControl::Stop);
+                        let _ = sender.send(RecordingControl::Discard);
                     }
                     hide_recording_frame();
                     close_recording_hud(&mut recording_hud.borrow_mut(), cx);
@@ -217,8 +261,11 @@ fn main() -> anyhow::Result<()> {
                     });
                 }
                 CaptureCommand::Cancel => {
+                    // Only a countdown or a selection ends here, never a
+                    // take. After Start now the session may already be up:
+                    // Discard throws it away instead of saving it.
                     if let Some(sender) = recording_stop.lock().unwrap().take() {
-                        let _ = sender.send(RecordingControl::Stop);
+                        let _ = sender.send(RecordingControl::Discard);
                     }
                     hide_recording_frame();
                     close_recording_hud(&mut recording_hud.borrow_mut(), cx);
@@ -227,10 +274,24 @@ fn main() -> anyhow::Result<()> {
                         window.activate_window();
                     });
                 }
-                CaptureCommand::CaptureDisplay | CaptureCommand::CaptureWindowUnderPointer
+                CaptureCommand::CaptureDisplay
+                | CaptureCommand::CaptureWindowUnderPointer
+                | CaptureCommand::RepeatArea
                     if matches!(controller.read(cx).state(), CaptureState::Selecting(_)) =>
                 {
-                    match platform::pointer_target(*command) {
+                    let target = match command {
+                        // The guard above opened the overlay when this is None.
+                        CaptureCommand::RepeatArea => controller
+                            .read(cx)
+                            .settings()
+                            .last_region
+                            .as_ref()
+                            .and_then(platform::recall_region)
+                            .map(CaptureTarget::Region)
+                            .ok_or_else(|| anyhow::anyhow!("no area to repeat")),
+                        _ => platform::pointer_target(*command),
+                    };
+                    match target {
                         Ok(target) => {
                             let screenshot = matches!(
                                 controller.read(cx).state(),
@@ -443,6 +504,7 @@ fn main() -> anyhow::Result<()> {
                     let (started_sender, started_receiver) = async_channel::bounded(1);
                     let task = cx.background_executor().spawn(async move {
                         match stop_receiver.recv_timeout(Duration::from_secs(u64::from(seconds))) {
+                            Ok(RecordingControl::StartNow) => {}
                             Ok(_) => return Ok(None),
                             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
                             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -460,6 +522,7 @@ fn main() -> anyhow::Result<()> {
                             match stop_receiver.recv() {
                                 Ok(RecordingControl::Pause) => session.pause()?,
                                 Ok(RecordingControl::Resume) => session.resume()?,
+                                Ok(RecordingControl::StartNow) => {}
                                 Ok(RecordingControl::Stop) | Err(_) => break session.stop().map(Some),
                                 // Nothing here is worth failing over: the take
                                 // is unwanted, and a restart's new session may

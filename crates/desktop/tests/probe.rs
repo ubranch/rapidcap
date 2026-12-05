@@ -10,6 +10,6 @@ fn probe_prints_json_without_starting_gpui() {
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["app_id"], "com.inspire.rapidcap");
     // macOS has no window-under-pointer hotkey.
-    let expected = if cfg!(target_os = "macos") { 8 } else { 9 };
+    let expected = if cfg!(target_os = "macos") { 9 } else { 10 };
     assert_eq!(value["hotkeys"].as_array().unwrap().len(), expected);
 }

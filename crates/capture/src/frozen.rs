@@ -38,6 +38,13 @@ impl FrozenScreen {
         Some([bytes[0], bytes[1], bytes[2], bytes[3]])
     }
 
+    /// `#RRGGBB` of the pixel at a virtual-screen point: the colour the
+    /// saved file holds there, since the shot is cropped from this grab.
+    pub fn hex_at(&self, x: i32, y: i32) -> Option<String> {
+        let [b, g, r, _] = self.pixel(x, y)?;
+        Some(format!("#{r:02X}{g:02X}{b:02X}"))
+    }
+
     /// The target cut out of this grab as RGBA, clipped to the grab.
     pub fn crop(&self, target: &CaptureTarget) -> Option<CapturedFrame> {
         let region = match target {
@@ -220,6 +227,30 @@ mod tests {
         assert_eq!(screen.pixel(-1, 11), Some([3, 0, 9, 255]));
         assert_eq!(screen.pixel(0, 10), None);
         assert_eq!(screen.pixel(-3, 10), None);
+    }
+
+    /// The loupe's hex is the pixel the saved PNG holds at that point.
+    #[test]
+    fn hex_matches_the_pixel_in_the_saved_crop() {
+        let screen = screen();
+        let crop = screen
+            .crop(&CaptureTarget::Region(PhysicalRegion {
+                x: -2,
+                y: 10,
+                width: 2,
+                height: 2,
+            }))
+            .unwrap();
+        for (index, (x, y)) in [(-2, 10), (-1, 10), (-2, 11), (-1, 11)]
+            .into_iter()
+            .enumerate()
+        {
+            let rgba = &crop.rgba[index * 4..index * 4 + 3];
+            let expected = format!("#{:02X}{:02X}{:02X}", rgba[0], rgba[1], rgba[2]);
+            assert_eq!(screen.hex_at(x, y), Some(expected));
+        }
+        assert_eq!(screen.hex_at(-2, 10).as_deref(), Some("#090000"));
+        assert_eq!(screen.hex_at(0, 10), None);
     }
 
     #[test]

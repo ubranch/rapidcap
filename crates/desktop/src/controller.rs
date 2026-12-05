@@ -220,6 +220,14 @@ impl AppController {
         );
     }
 
+    /// Whether Esc in the preview copies the capture before it closes.
+    pub fn toggle_copy_on_esc(&mut self, cx: &mut Context<Self>) {
+        self.edit_settings(
+            |settings| settings.screenshot.copy_on_esc = !settings.screenshot.copy_on_esc,
+            cx,
+        );
+    }
+
     /// Whether the panel gets out of the way while a recording runs.
     ///
     /// Off leaves it on screen and unrecordable rather than in the file; see
@@ -314,6 +322,7 @@ impl AppController {
             CaptureCommand::CaptureRegion
                 | CaptureCommand::CaptureActiveWindow
                 | CaptureCommand::CaptureDisplay
+                | CaptureCommand::RepeatArea
                 | CaptureCommand::CaptureWindowUnderPointer
                 | CaptureCommand::ToggleVideo
                 | CaptureCommand::ToggleGif
@@ -322,15 +331,20 @@ impl AppController {
         }
         let previous = self.state.clone();
         let next = match command {
-            CaptureCommand::CaptureRegion | CaptureCommand::CaptureDisplay => {
-                self.start(CaptureKind::RegionScreenshot)
-            }
+            CaptureCommand::CaptureRegion
+            | CaptureCommand::CaptureDisplay
+            | CaptureCommand::RepeatArea => self.start(CaptureKind::RegionScreenshot),
             CaptureCommand::CaptureActiveWindow | CaptureCommand::CaptureWindowUnderPointer => {
                 self.start(CaptureKind::ActiveWindowScreenshot)
             }
             CaptureCommand::ToggleVideo => self.toggle_recording(CaptureKind::Video),
             CaptureCommand::ToggleGif => self.toggle_recording(CaptureKind::Gif),
             CaptureCommand::TogglePause => self.toggle_pause(),
+            // Main ends the wait; the state moves on when the session starts.
+            CaptureCommand::SkipCountdown => match self.state {
+                CaptureState::Countdown(..) => Ok(self.state.clone()),
+                _ => Err(CommandError::Busy),
+            },
             CaptureCommand::Cancel => self.state.clone().cancel().map_err(CommandError::from),
             CaptureCommand::Restart => match self.state {
                 CaptureState::Recording(kind) | CaptureState::Paused(kind)
@@ -885,6 +899,38 @@ mod tests {
         assert_eq!(
             controller.read_with(cx, |controller, _| controller.state().clone()),
             CaptureState::Selecting(CaptureKind::RegionScreenshot)
+        );
+    }
+
+    #[gpui::test]
+    fn repeat_area_starts_a_screenshot_selection(cx: &mut TestAppContext) {
+        let controller = cx.new(|_| AppController::new(Settings::default(), paths()));
+        controller.update(cx, |controller, cx| {
+            controller.dispatch(CaptureCommand::RepeatArea, cx).unwrap();
+        });
+        assert_eq!(
+            controller.read_with(cx, |controller, _| controller.state().clone()),
+            CaptureState::Selecting(CaptureKind::RegionScreenshot)
+        );
+    }
+
+    #[gpui::test]
+    fn skip_countdown_only_answers_a_countdown(cx: &mut TestAppContext) {
+        let controller = cx.new(|_| AppController::new(Settings::default(), paths()));
+        let idle = controller.update(cx, |controller, cx| {
+            controller.dispatch(CaptureCommand::SkipCountdown, cx)
+        });
+        assert_eq!(idle, Err(CommandError::Busy));
+        controller.update(cx, |controller, cx| {
+            controller.set_state_for_test(CaptureState::Countdown(CaptureKind::Video, 5));
+            controller
+                .dispatch(CaptureCommand::SkipCountdown, cx)
+                .unwrap();
+        });
+        assert_eq!(
+            controller.read_with(cx, |controller, _| controller.state().clone()),
+            CaptureState::Countdown(CaptureKind::Video, 5),
+            "the session start, not the command, ends the countdown"
         );
     }
 }

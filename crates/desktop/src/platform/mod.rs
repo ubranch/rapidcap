@@ -53,17 +53,39 @@ pub use macos::{
 };
 #[cfg(windows)]
 pub use windows::{
-    SingleInstance, drag_main_window, exclude_from_capture, hide_main_window, hide_recording_frame,
-    lock_window_size, monitor_containing, monitor_under_cursor, move_to_trash, open_path,
-    panel_handle, place_main_window, place_window, remember_main_window, resize_main_window,
-    reveal_path, set_no_activate, set_panel_recordable, show_main_window, show_recording_frame,
-    text_scale, tray_icon_size, virtual_screen, window_drag_grab, window_under_cursor, work_area,
+    SingleInstance, drag_file_out, drag_main_window, exclude_from_capture, hide_main_window,
+    hide_recording_frame, lock_window_size, monitor_containing, monitor_under_cursor,
+    move_to_trash, open_path, panel_handle, place_main_window, place_window, recall_region,
+    remember_main_window, remembered_region, resize_main_window, reveal_path, set_no_activate,
+    set_panel_recordable, show_main_window, show_recording_frame, text_scale, tray_icon_size,
+    virtual_screen, window_drag_grab, window_under_cursor, work_area,
 };
 
 /// The window under the pointer. macOS has no pointer-window lookup yet.
 #[cfg(target_os = "macos")]
 pub fn window_under_cursor() -> anyhow::Result<CaptureTarget> {
     anyhow::bail!("window under pointer is not supported on macOS yet")
+}
+
+/// The Mac app drags files out natively; this GPUI build has no drag source.
+#[cfg(target_os = "macos")]
+pub fn drag_file_out(path: &Path) {
+    tracing::warn!(path = %path.display(), "dragging a file out is not supported on macOS yet");
+}
+
+/// macOS keeps no display names here yet: Repeat area opens the overlay.
+#[cfg(target_os = "macos")]
+pub fn remembered_region(
+    _region: &rapidcap_capture::PhysicalRegion,
+) -> Option<rapidcap_capture::LastRegion> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+pub fn recall_region(
+    _last: &rapidcap_capture::LastRegion,
+) -> Option<rapidcap_capture::PhysicalRegion> {
+    None
 }
 
 /// What a no-overlay screenshot command captures, read at the moment it fires:
@@ -145,7 +167,7 @@ const MENU_STATE: &str = "state";
 /// A table rather than a `match`, because the lookup runs both ways: the menu
 /// builder needs an id for a command, and `MenuEvent` - a `'static` closure
 /// that never sees the app - needs the command back out of an id.
-const MENU_COMMANDS: [(&str, CaptureCommand); 10] = [
+const MENU_COMMANDS: [(&str, CaptureCommand); 12] = [
     ("capture-region", CaptureCommand::CaptureRegion),
     ("capture-window", CaptureCommand::CaptureActiveWindow),
     ("record-video", CaptureCommand::ToggleVideo),
@@ -156,6 +178,8 @@ const MENU_COMMANDS: [(&str, CaptureCommand); 10] = [
         "capture-window-under-pointer",
         CaptureCommand::CaptureWindowUnderPointer,
     ),
+    ("repeat-area", CaptureCommand::RepeatArea),
+    ("skip-countdown", CaptureCommand::SkipCountdown),
     ("restart-recording", CaptureCommand::Restart),
     ("discard-recording", CaptureCommand::Discard),
     ("stop-recording", CaptureCommand::Stop),
@@ -260,9 +284,9 @@ pub fn shortcut_label(command: CaptureCommand) -> Option<String> {
 /// How many commands carry a global shortcut. macOS has no pointer-window
 /// lookup, so it binds no "window under pointer" chord.
 #[cfg(not(target_os = "macos"))]
-pub const HOTKEY_COUNT: usize = 9;
+pub const HOTKEY_COUNT: usize = 10;
 #[cfg(target_os = "macos")]
-pub const HOTKEY_COUNT: usize = 8;
+pub const HOTKEY_COUNT: usize = 9;
 
 /// The default shortcuts, one per command.
 ///
@@ -275,7 +299,8 @@ pub const HOTKEY_COUNT: usize = 8;
 /// printing a key that will never fire.
 ///
 /// Region, window, video and GIF stay on primary+Shift+letter or the asked
-/// Alt chords. Display, pointer-window, restart and stop ship unbound: their
+/// Alt chords. Display, repeat area, pointer-window, restart and stop ship
+/// unbound (a global Ctrl+Shift+R or F would steal browser shortcuts): their
 /// old Alt+Shift+letter defaults fired whenever a user switched keyboard
 /// layout (Alt+Shift) and typed. They can still be set in Settings.
 ///
@@ -294,6 +319,7 @@ pub fn default_hotkey_specs() -> [HotkeySpec; HOTKEY_COUNT] {
         CaptureCommand::ToggleGif,
         CaptureCommand::TogglePause,
         CaptureCommand::CaptureDisplay,
+        CaptureCommand::RepeatArea,
         #[cfg(not(target_os = "macos"))]
         CaptureCommand::CaptureWindowUnderPointer,
         CaptureCommand::Restart,
@@ -697,6 +723,7 @@ fn menu_actions(state: &CaptureState) -> Vec<MenuAction> {
             MenuAction::new(CaptureCommand::CaptureRegion, t("Screenshot area")),
             MenuAction::new(CaptureCommand::CaptureActiveWindow, t("Screenshot window")),
             MenuAction::new(CaptureCommand::CaptureDisplay, t("Screenshot display")),
+            MenuAction::new(CaptureCommand::RepeatArea, t("Repeat area")),
             MenuAction::new(CaptureCommand::ToggleVideo, t("Record video")),
             MenuAction::new(CaptureCommand::ToggleGif, t("Record GIF")),
         ],
@@ -714,7 +741,10 @@ fn menu_actions(state: &CaptureState) -> Vec<MenuAction> {
         ],
         // Stop during a countdown cancels it.
         CaptureState::Countdown(_, _) => {
-            vec![MenuAction::new(CaptureCommand::Stop, t("Cancel countdown"))]
+            vec![
+                MenuAction::new(CaptureCommand::SkipCountdown, t("Start now")),
+                MenuAction::new(CaptureCommand::Stop, t("Cancel countdown")),
+            ]
         }
         // Selecting draws a full-screen overlay with the tray behind it, and
         // Finalizing accepts nothing at all.
@@ -1435,9 +1465,10 @@ mod tests {
         );
         assert_eq!(
             commands(CaptureState::Countdown(CaptureKind::Video, 3)),
-            [CaptureCommand::Stop]
+            [CaptureCommand::SkipCountdown, CaptureCommand::Stop]
         );
         assert!(commands(CaptureState::Idle).contains(&CaptureCommand::CaptureDisplay));
+        assert!(commands(CaptureState::Idle).contains(&CaptureCommand::RepeatArea));
     }
 
     #[test]
@@ -1445,6 +1476,7 @@ mod tests {
         let defaults = default_hotkey_specs();
         for command in [
             CaptureCommand::CaptureDisplay,
+            CaptureCommand::RepeatArea,
             #[cfg(not(target_os = "macos"))]
             CaptureCommand::CaptureWindowUnderPointer,
             CaptureCommand::Restart,

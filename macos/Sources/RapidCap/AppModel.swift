@@ -9,11 +9,12 @@ import Observation
 import SwiftUI
 
 enum CaptureKind: String {
-    case region, window, video, gif
+    case region, window, video, gif, fullscreen, repeatRegion
 
     var noun: String {
         switch self {
-        case .region: String(localized: "Region")
+        case .region, .repeatRegion: String(localized: "Region")
+        case .fullscreen: String(localized: "Screen")
         case .window: String(localized: "Window")
         case .video: String(localized: "Video")
         case .gif: String(localized: "GIF")
@@ -86,6 +87,7 @@ final class AppModel {
 
     @ObservationIgnored private var recording: (any Recorder)?
     @ObservationIgnored private var countdownTask: Task<Void, Never>?
+    @ObservationIgnored private var countdownPick: Pick?
     @ObservationIgnored private var savedClearTask: Task<Void, Never>?
     @ObservationIgnored private var hidPanel = false
     /// Bumped by every recording start and every cancel. A start that comes
@@ -102,9 +104,14 @@ final class AppModel {
     @ObservationIgnored let frame = FrameController()
     @ObservationIgnored weak var panel: NSWindow?
 
+    /// False when settings.json did not load: the model then runs on
+    /// stand-ins, and saving them would overwrite the user's real file.
+    @ObservationIgnored private var settingsLoaded = false
+
     init() {
         do {
             (settings, paths, version) = try Core.load()
+            settingsLoaded = true
         } catch {
             settings = Settings.fallback
             let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -154,6 +161,7 @@ final class AppModel {
         change(&next)
         guard next != settings else { return }
         settings = next
+        guard settingsLoaded else { return }
         do {
             try Core.save(next)
         } catch {
@@ -224,6 +232,8 @@ final class AppModel {
             restorePanel()
         case .countdown:
             countdownTask?.cancel()
+            Hotkeys.shared.holdCountdownKeys(nil)
+            countdownPick = nil
             hud.close()
             frame.close()
             state = .idle
@@ -286,12 +296,27 @@ final class AppModel {
             error = String(localized: "Allow RapidCap in System Settings › Privacy & Security › Screen Recording.")
             return
         }
+        // No overlay for these: the shot is known before anything is shown.
+        // No overlay for these: the shot is known before anything is shown.
+        if kind == .fullscreen || kind == .repeatRegion {
+            state = .finalizing(kind)
+            Task { [weak self] in
+                guard let self else { return }
+                let pick = kind == .fullscreen ? await self.screenUnderCursor() : await self.repeatPick()
+                guard case .finalizing(kind) = self.state else { return }
+                self.state = .idle
+                // No last region, or it no longer fits its display.
+                guard let pick else { return self.begin(.region) }
+                self.shoot(kind, pick)
+            }
+            return
+        }
         state = .selecting(kind)
         if settings.hide_panel_while_capturing, let panel, panel.isVisible {
             panel.orderOut(nil)
             hidPanel = true
         }
-        overlay.open(pickWindow: kind == .window) { [weak self] pick in
+        overlay.open(pickWindow: kind == .window, holdsStill: !kind.isRecording) { [weak self] pick in
             guard let self else { return }
             guard let pick else {
                 self.state = .idle
@@ -306,7 +331,50 @@ final class AppModel {
         }
     }
 
+    /// The whole display under the pointer, cut from a still of it.
+    private func screenUnderCursor() async -> Pick? {
+        let mouse = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main,
+              let id = screen.displayID, let still = await FrozenDisplay.grab([screen])[id]
+        else { return nil }
+        Core.releaseFrozen()
+        let whole = PixelRect(x: 0, y: 0, width: UInt32(still.width), height: UInt32(still.height))
+        var pick = still.hold(whole, processName: nil)
+        pick.local = nil // a full screen is not a region to repeat
+        return pick
+    }
+
+    /// The last region, in the same pixels of the same display. Nil when
+    /// that display is gone or the region no longer fits wholly on it.
+    private func repeatPick() async -> Pick? {
+        guard let last = settings.last_region, let id = UInt32(last.display), last.x >= 0, last.y >= 0,
+              let screen = NSScreen.screens.first(where: { $0.displayID == id }),
+              let still = await FrozenDisplay.grab([screen])[id],
+              Int(last.x) + Int(last.width) <= still.width, Int(last.y) + Int(last.height) <= still.height
+        else { return nil }
+        Core.releaseFrozen()
+        return still.hold(PixelRect(x: last.x, y: last.y, width: last.width, height: last.height),
+                          processName: nil)
+    }
+
+    /// Only `last_region` is written, through the core, which leaves every
+    /// other setting on disk alone - and writes nothing when the file did
+    /// not load, since this model then runs on stand-in settings.
+    private func remember(_ pick: Pick) {
+        guard settingsLoaded, let id = pick.display, let local = pick.local else { return }
+        let region = LastRegion(display: String(id), x: local.x, y: local.y, width: local.width, height: local.height)
+        guard settings.last_region != region else { return }
+        settings.last_region = region
+        Task { [weak self] in
+            let saved = await offMain { Result { try Core.setLastRegion(region) } }
+            if case let .failure(problem) = saved {
+                self?.error = String(localized: "Last region not saved: \(problem.localizedDescription)")
+            }
+        }
+    }
+
     private func shoot(_ kind: CaptureKind, _ pick: Pick) {
+        if kind == .region || kind == .repeatRegion { remember(pick) }
         state = .finalizing(kind)
         Task { [weak self] in
             // The overlay has to be gone from the window server before the
@@ -317,10 +385,29 @@ final class AppModel {
         }
     }
 
+    /// Enter or a click on the HUD during the countdown: record now.
+    func startNow() {
+        guard case let .countdown(kind, remaining) = state, remaining > 0, let pick = countdownPick else { return }
+        countdownTask?.cancel()
+        startRecording(kind, pick)
+    }
+
     private func startCountdown(_ kind: CaptureKind, _ pick: Pick) {
         frame.show(around: pick.points, model: self)
         hud.show(model: self, near: pick.points)
         let seconds = settings.countdown_seconds
+        countdownPick = pick
+        if seconds > 0 {
+            // In countdown before the keys are taken, so a cancel that comes
+            // first finds the countdown and ends it, keys included.
+            state = .countdown(kind, seconds)
+            Hotkeys.shared.holdCountdownKeys { [weak self] key in
+                switch key {
+                case .start: self?.startNow()
+                case .cancel: if case .countdown = self?.state { self?.cancel() }
+                }
+            }
+        }
         countdownTask = Task { [weak self] in
             for remaining in stride(from: seconds, to: 0, by: -1) {
                 self?.state = .countdown(kind, remaining)
@@ -332,6 +419,8 @@ final class AppModel {
     }
 
     private func startRecording(_ kind: CaptureKind, _ pick: Pick) {
+        Hotkeys.shared.holdCountdownKeys(nil)
+        countdownPick = nil
         state = .countdown(kind, 0)
         session += 1
         let mine = session
@@ -513,13 +602,15 @@ final class AppModel {
 
 extension Settings {
     static let fallback = Settings(
-        schema_version: 1,
-        screenshot: .init(png_to_jpeg_threshold_bytes: 2_097_152, jpeg_quality: 90, copy_to_clipboard: true),
+        schema_version: 2,
+        screenshot: .init(png_to_jpeg_threshold_bytes: 2_097_152, jpeg_quality: 90, copy_to_clipboard: true,
+                          copy_on_esc: true),
         video: .init(fps: 30, bitrate: 3_000_000, preset: "p7", tune: "hq"),
         audio: .init(enabled: true, microphone: nil, bitrate: 128_000, channels: 2),
         gif: .init(fps: 15, palette_stats_mode: "full", dither: "sierra2_4a"),
         countdown_seconds: 5,
-        hide_panel_while_capturing: true
+        hide_panel_while_capturing: true,
+        last_region: nil
     )
 }
 

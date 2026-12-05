@@ -169,8 +169,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return made
         }()
         window.title = url.lastPathComponent
-        NSApp.activate()
+        // Forced: macOS may decline a polite activate from a background app,
+        // and then the first Esc or ⌘C goes to the app that was in front.
+        NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(window.contentView)
     }
 
     private func measureTitlebar() {
@@ -213,6 +216,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .video: model.trigger(.video)
         case .gif: model.trigger(.gif)
         case .pause: model.togglePause()
+        case .fullscreen: model.trigger(.fullscreen)
+        case .repeatRegion: model.trigger(.repeatRegion)
         }
     }
 
@@ -267,6 +272,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func menuWindow() { model.trigger(.window) }
     @objc private func menuVideo() { model.trigger(.video) }
     @objc private func menuGif() { model.trigger(.gif) }
+    @objc private func menuFullscreen() { model.trigger(.fullscreen) }
+    @objc private func menuRepeat() { model.trigger(.repeatRegion) }
     @objc private func menuShow() { show() }
     @objc private func menuGallery() { open(.gallery) }
     @objc private func menuFolder() { model.openOutput() }
@@ -297,6 +304,8 @@ extension AppDelegate: NSMenuDelegate {
         let recordingGif = model.state == .recording(.gif) || model.state == .paused(.gif)
         item(String(localized: "Capture region"), #selector(menuRegion), "rectangle.dashed", .region)
         item(String(localized: "Capture window"), #selector(menuWindow), "macwindow", .window)
+        item(String(localized: "Capture screen"), #selector(menuFullscreen), "display", .fullscreen)
+        item(String(localized: "Repeat last region"), #selector(menuRepeat), "arrow.counterclockwise", .repeatRegion)
         item(recordingVideo ? String(localized: "Stop recording") : String(localized: "Record video"),
              #selector(menuVideo), recordingVideo ? "stop.fill" : "video", .video)
         item(recordingGif ? String(localized: "Stop GIF") : String(localized: "Record GIF"), #selector(menuGif),

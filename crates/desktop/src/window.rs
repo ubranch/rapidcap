@@ -1064,6 +1064,40 @@ impl Render for MainWindow {
                                     .into_any_element(),
                                 }
                             }))
+                            // Fullscreen and Repeat area ship with no chord,
+                            // so the panel is where they are reached.
+                            .when(state == CaptureState::Idle, |row| {
+                                row.child(
+                                    controls::icon_button(
+                                        "panel-capture-display",
+                                        Icon::Viewfinder,
+                                        t("Screenshot display"),
+                                        {
+                                            let view = cx.entity().downgrade();
+                                            move |_, _, cx| {
+                                                let _ = view.update(cx, |this, cx| {
+                                                    this.dispatch(CaptureCommand::CaptureDisplay, cx)
+                                                });
+                                            }
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    controls::icon_button(
+                                        "panel-repeat-area",
+                                        Icon::Restart,
+                                        t("Repeat area"),
+                                        {
+                                            let view = cx.entity().downgrade();
+                                            move |_, _, cx| {
+                                                let _ = view.update(cx, |this, cx| {
+                                                    this.dispatch(CaptureCommand::RepeatArea, cx)
+                                                });
+                                            }
+                                        },
+                                    ),
+                                )
+                            })
                             .child(div().flex_1())
                             .when(low_disk, |row| {
                                 row.child(crate::gallery::low_disk_chip().self_center())

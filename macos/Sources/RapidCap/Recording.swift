@@ -192,6 +192,10 @@ private struct HudView: View {
             Text(seconds > 0 ? String(localized: "\(kind.noun) in \(seconds)") : String(localized: "Starting…"))
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.secondary)
+                // A click starts now, the same as Return.
+                .contentShape(.rect)
+                .onTapGesture { model.startNow() }
+                .help(String(localized: "Click or press Return to start now · Esc cancels"))
         case .recording, .paused:
             HStack(spacing: 6) {
                 RecordingDot(active: !isPaused, now: now)

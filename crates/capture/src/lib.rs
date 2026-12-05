@@ -43,7 +43,8 @@ pub use recording::{
 };
 pub use screenshot::{SavedCapture, ScreenshotError, capture_and_save, save_capture};
 pub use settings::{
-    AppPaths, DITHERS, PALETTE_STATS_MODES, ScreenshotAfter, Settings, SettingsError, SettingsStore,
+    AppPaths, DITHERS, LastRegion, PALETTE_STATS_MODES, ScreenshotAfter, Settings, SettingsError,
+    SettingsStore,
 };
 pub use state::{
     CaptureCommand, CaptureEvent, CaptureFailure, CaptureKind, CaptureState, SavedOutput,

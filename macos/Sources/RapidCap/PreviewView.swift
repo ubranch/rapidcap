@@ -9,6 +9,8 @@ import SwiftUI
 struct PreviewRoot: View {
     let model: AppModel
     let metrics: MetricsBox
+    /// Why the last copy failed; the window stays open to show it.
+    @Local private var problem: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -19,6 +21,14 @@ struct PreviewRoot: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer(minLength: 6)
+                if let problem {
+                    Text(problem)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(problem)
+                }
             }
             .padding(.leading, metrics.value.leading)
             .padding(.trailing, 10)
@@ -40,20 +50,46 @@ struct PreviewRoot: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .ignoresSafeArea()
-        // Esc closes the window. A real but invisible button, because a
-        // hidden one takes no keyboard shortcut.
+        // Esc copies, then closes (the Shottr habit: shoot, Esc, paste);
+        // ⌘C copies and stays; ⌘S shows the file. Real but invisible
+        // buttons, because a hidden one takes no keyboard shortcut.
         .background {
-            Button(String(localized: "Close")) { model.closePreview() }
+            ZStack {
+                Button(String(localized: "Close")) {
+                    guard let url = model.previewing else { return model.closePreview() }
+                    if model.settings.screenshot.copy_on_esc, !copy(url) { return }
+                    model.closePreview()
+                }
                 .keyboardShortcut(.cancelAction)
-                .opacity(0)
-                .frame(width: 0, height: 0)
-                .accessibilityHidden(true)
+                Button(String(localized: "Copy")) { if let url = model.previewing { _ = copy(url) } }
+                    .keyboardShortcut("c", modifiers: .command)
+                Button(String(localized: "Show in Finder")) { if let url = model.previewing { model.reveal(url) } }
+                    .keyboardShortcut("s", modifiers: .command)
+            }
+            .opacity(0)
+            .frame(width: 0, height: 0)
+            .accessibilityHidden(true)
+        }
+        .onChange(of: model.previewing) { problem = nil }
+    }
+
+    /// The picture itself plus its file, so a chat pastes the image and
+    /// Finder pastes the file; a video or GIF goes as the file. False, with
+    /// the reason shown, when the clipboard did not take it.
+    private func copy(_ url: URL) -> Bool {
+        do {
+            try copyCapture(url)
+            problem = nil
+            return true
+        } catch {
+            problem = String(localized: "Not copied: \(error.localizedDescription)")
+            return false
         }
     }
 
     private func actions(_ url: URL) -> some View {
         HStack(spacing: 8) {
-            IconButton(symbol: "doc.on.doc", help: String(localized: "Copy")) { try? Core.copyFile(url) }
+            IconButton(symbol: "doc.on.doc", help: String(localized: "Copy")) { _ = copy(url) }
             IconButton(symbol: "folder", help: String(localized: "Show in Finder")) { model.reveal(url) }
             IconButton(symbol: "trash", help: String(localized: "Move to Trash")) {
                 // The gallery's delete: to the Trash, then let the gallery
@@ -69,6 +105,27 @@ struct PreviewRoot: View {
         }
         .padding(.horizontal, 12)
         .frame(height: 44)
+    }
+}
+
+/// Clipboard copy of a capture: a still goes as PNG data and its file URL
+/// on one item; anything else as the file, through the core.
+@MainActor
+func copyCapture(_ url: URL) throws {
+    let still = ["png", "jpg", "jpeg"].contains(url.pathExtension.lowercased())
+    guard still else { return try Core.copyFile(url) }
+    guard let image = NSImage(contentsOf: url), let tiff = image.tiffRepresentation,
+          let png = url.pathExtension.lowercased() == "png"
+            ? try? Data(contentsOf: url) : NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:])
+    else { throw CoreError(message: String(localized: "the picture could not be read")) }
+    let item = NSPasteboardItem()
+    item.setData(png, forType: .png)
+    item.setData(tiff, forType: .tiff)
+    item.setString(url.absoluteString, forType: .fileURL)
+    let board = NSPasteboard.general
+    board.clearContents()
+    guard board.writeObjects([item]) else {
+        throw CoreError(message: String(localized: "the clipboard refused it"))
     }
 }
 
@@ -102,7 +159,8 @@ private struct AnimatedImageView: NSViewRepresentable {
     let url: URL
 
     func makeNSView(context: Context) -> NSImageView {
-        let view = NSImageView()
+        let view = DraggableImageView()
+        view.url = url
         view.image = NSImage(contentsOf: url)
         view.animates = true
         view.imageScaling = .scaleProportionallyUpOrDown
@@ -114,6 +172,26 @@ private struct AnimatedImageView: NSViewRepresentable {
     }
 
     func updateNSView(_ view: NSImageView, context: Context) {}
+}
+
+/// A GIF view a file can be dragged out of, after the same 4 px.
+private final class DraggableImageView: NSImageView, NSDraggingSource {
+    var url: URL?
+    private var downPoint: NSPoint?
+
+    override func mouseDown(with event: NSEvent) { downPoint = convert(event.locationInWindow, from: nil) }
+
+    override func mouseDragged(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        guard let down = downPoint, let url, hypot(point.x - down.x, point.y - down.y) >= 4 else { return }
+        downPoint = nil
+        beginFileDrag(url, event: event, from: self, at: down)
+    }
+
+    override func mouseUp(with event: NSEvent) { downPoint = nil }
+
+    func draggingSession(_ session: NSDraggingSession,
+                         sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation { .copy }
 }
 
 /// A still picture the user can zoom: pinch or Command-scroll zooms at the
@@ -157,6 +235,8 @@ private final class ZoomScrollView: NSScrollView {
     /// While true, window resizes keep the picture fitted.
     private var atFit = true
     private var dragStart: NSPoint?
+    /// Where the press began, until the drag is known to pan or take the file.
+    private var downPoint: NSPoint?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -274,11 +354,22 @@ private final class ZoomScrollView: NSScrollView {
             return
         }
         dragStart = point
+        downPoint = point
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard let start = dragStart else { return }
         let point = convert(event.locationInWindow, from: nil)
+        // At fit any drag takes the file out; zoomed in, a plain drag pans
+        // and Option-drag takes the file out. 4 px first, so a click stays one.
+        if let down = downPoint, atFit || event.modifierFlags.contains(.option) {
+            guard hypot(point.x - down.x, point.y - down.y) >= 4, let url else { return }
+            downPoint = nil
+            dragStart = nil
+            beginFileDrag(url, event: event, from: self, at: down)
+            return
+        }
+        downPoint = nil
         var origin = contentView.bounds.origin
         origin.x -= (point.x - start.x) / magnification
         origin.y -= (point.y - start.y) / magnification
@@ -290,7 +381,26 @@ private final class ZoomScrollView: NSScrollView {
 
     override func mouseUp(with event: NSEvent) {
         dragStart = nil
+        downPoint = nil
     }
+}
+
+/// Drags the saved file out to Finder, a chat, a mail. The preview stays.
+@MainActor
+private func beginFileDrag(_ url: URL, event: NSEvent, from view: NSView & NSDraggingSource, at point: NSPoint) {
+    let item = NSDraggingItem(pasteboardWriter: url as NSURL)
+    let icon = NSImage(contentsOf: url) ?? NSWorkspace.shared.icon(forFile: url.path)
+    let side: CGFloat = 96
+    let ratio = icon.size.width > 0 ? icon.size.height / icon.size.width : 1
+    let size = ratio > 1 ? NSSize(width: side / ratio, height: side) : NSSize(width: side, height: side * ratio)
+    item.setDraggingFrame(NSRect(origin: NSPoint(x: point.x - size.width / 2, y: point.y - size.height / 2), size: size),
+                          contents: icon)
+    view.beginDraggingSession(with: [item], event: event, source: view)
+}
+
+extension ZoomScrollView: NSDraggingSource {
+    func draggingSession(_ session: NSDraggingSession,
+                         sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation { .copy }
 }
 
 /// A video with the system's inline controls, playing once from the start.
@@ -300,7 +410,8 @@ private struct VideoPlayerView: NSViewRepresentable {
     let url: URL
 
     func makeNSView(context: Context) -> AVPlayerView {
-        let view = AVPlayerView()
+        let view = DraggablePlayerView()
+        view.url = url
         view.controlsStyle = .inline
         view.videoGravity = .resizeAspect
         let player = AVPlayer(url: url)
@@ -315,4 +426,32 @@ private struct VideoPlayerView: NSViewRepresentable {
         view.player?.pause()
         view.player = nil
     }
+}
+
+/// A player the file can be dragged out of. A press on the picture waits for
+/// 4 px of movement: then it drags the file; a release first goes back to the
+/// player as an ordinary click. The controls strip keeps its own events.
+private final class DraggablePlayerView: AVPlayerView, NSDraggingSource {
+    var url: URL?
+    /// The inline controls' height at the bottom; presses there are theirs.
+    private let controlsHeight: CGFloat = 56
+
+    override func mouseDown(with event: NSEvent) {
+        let start = convert(event.locationInWindow, from: nil)
+        let fromBottom = isFlipped ? bounds.maxY - start.y : start.y - bounds.minY
+        guard let url, let window, fromBottom > controlsHeight else { return super.mouseDown(with: event) }
+        while let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+            if next.type == .leftMouseUp {
+                window.postEvent(next, atStart: true)
+                return super.mouseDown(with: event)
+            }
+            let point = convert(next.locationInWindow, from: nil)
+            if hypot(point.x - start.x, point.y - start.y) >= 4 {
+                return beginFileDrag(url, event: next, from: self, at: start)
+            }
+        }
+    }
+
+    func draggingSession(_ session: NSDraggingSession,
+                         sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation { .copy }
 }
