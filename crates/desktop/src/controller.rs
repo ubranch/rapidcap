@@ -21,6 +21,8 @@ pub struct AppController {
     /// message has to outlive that: clearing it on the next command meant the
     /// user's click dismissed a notice they had not read yet.
     error: Option<CaptureFailure>,
+    /// The file of the last `OutputSaved`, which the panel's Saved chip shows.
+    last_saved: Option<std::path::PathBuf>,
     /// The command Retry re-runs, when there is a failure to retry.
     ///
     /// Only the four that start a capture are recorded. Pause and Cancel cannot
@@ -46,6 +48,7 @@ impl AppController {
             recorded: Duration::ZERO,
             recording_since: None,
             error: None,
+            last_saved: None,
             last_command: None,
             unavailable_hotkeys: Vec::new(),
         }
@@ -171,6 +174,7 @@ impl AppController {
             Ok(path) => {
                 self.state = CaptureState::Idle;
                 self.error = None;
+                self.last_saved = Some(path.clone());
                 cx.emit(CaptureEvent::OutputSaved(SavedOutput {
                     path,
                     recorded,
@@ -196,6 +200,7 @@ impl AppController {
             Ok(saved) => {
                 self.state = CaptureState::Idle;
                 self.error = None;
+                self.last_saved = Some(saved.path.clone());
                 cx.emit(CaptureEvent::OutputSaved(SavedOutput {
                     path: saved.path,
                     // A screenshot is an instant, so there is no duration to
@@ -226,8 +231,16 @@ impl AppController {
     /// and small, so an edit that writes the value already there costs a clone
     /// and saves a disk write plus a repaint.
     /// A saved capture is in the Recycle Bin: tell whatever shows it.
+    /// `trashed` is the path exactly as `last_saved` held it.
     pub fn forget_output(&mut self, trashed: std::path::PathBuf, cx: &mut Context<Self>) {
+        if self.last_saved.as_ref() == Some(&trashed) {
+            self.last_saved = None;
+        }
         cx.emit(CaptureEvent::OutputTrashed(trashed));
+    }
+
+    pub fn last_saved(&self) -> Option<&std::path::Path> {
+        self.last_saved.as_deref()
     }
 
     pub fn edit_settings(&mut self, edit: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {

@@ -7,7 +7,7 @@
 
 use std::{
     cell::RefCell,
-    sync::{Mutex, mpsc},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -25,12 +25,12 @@ use windows::{
             WindowsAndMessaging::{
                 CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
                 GetMessageW, HWND_TOPMOST, KillTimer, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
-                PeekMessageW, PostThreadMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
-                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowPos, SetWindowsHookExW,
-                ShowWindow, ULW_ALPHA, UnhookWindowsHookEx, UpdateLayeredWindow, WH_MOUSE_LL,
-                WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WM_TIMER, WM_XBUTTONDOWN,
-                WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-                WS_EX_TRANSPARENT, WS_POPUP,
+                PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassW, SW_HIDE,
+                SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowPos,
+                SetWindowsHookExW, ShowWindow, ULW_ALPHA, UnhookWindowsHookEx, UpdateLayeredWindow,
+                WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WM_TIMER,
+                WM_XBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
             },
         },
     },
@@ -44,35 +44,63 @@ const RING_LOGICAL: f32 = 44.0;
 const STROKE_LOGICAL: f32 = 3.0;
 /// Repaint interval while a ring fades.
 const FRAME_MS: u32 = 16;
+/// Posted by the hook to the ring window: a press at (wParam, lParam).
+const WM_CLICK: u32 = 0x8000 + 0x43; // WM_APP + 'C'
 
-/// The hook thread's id while the hook is installed.
-static THREAD: Mutex<Option<u32>> = Mutex::new(None);
+/// What the UI asked for, and the hook thread serving it.
+struct Hook {
+    /// The latest `set_click_rings` value.
+    wanted: bool,
+    /// A hook thread is starting and has not reported yet.
+    starting: bool,
+    /// The running hook thread's id.
+    thread: Option<u32>,
+}
 
-/// Install (`on`) or remove the hook. Idempotent: the caller can call it on
-/// every state change.
+static HOOK: Mutex<Hook> = Mutex::new(Hook {
+    wanted: false,
+    starting: false,
+    thread: None,
+});
+
+fn hook_state() -> std::sync::MutexGuard<'static, Hook> {
+    HOOK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Install (`on`) or remove the hook. Idempotent, and never waits: the hook
+/// thread starts on its own, and a stop that arrives before it has finished
+/// starting is picked up by the thread itself once it is ready.
 pub fn set_click_rings(on: bool) {
-    let colour = super::windows::frame_colour();
-    let mut thread = THREAD
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    match (on, *thread) {
-        (true, None) => {
-            let (sender, receiver) = mpsc::channel();
-            let spawned = std::thread::Builder::new()
+    let mut hook = hook_state();
+    hook.wanted = on;
+    if on {
+        if hook.thread.is_none() && !hook.starting {
+            let colour = super::windows::frame_colour();
+            match std::thread::Builder::new()
                 .name("click-rings".into())
-                .spawn(move || run(colour, sender));
-            if let Err(error) = spawned {
-                tracing::error!(%error, "start click rings");
-                return;
+                .spawn(move || run(colour))
+            {
+                Ok(_) => hook.starting = true,
+                Err(error) => tracing::error!(%error, "start click rings"),
             }
-            *thread = receiver.recv().ok().flatten();
         }
-        (false, Some(id)) => {
-            // SAFETY: posting to a thread id we own; a dead thread just fails.
-            let _ = unsafe { PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0)) };
-            *thread = None;
+    } else if let Some(id) = hook.thread.take() {
+        // SAFETY: posting to a thread id we own; a dead thread just fails.
+        let _ = unsafe { PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+/// Called by a hook thread once it is ready: whether to keep running. A
+/// stop that came in while it started makes it quit straight away.
+fn report_ready(id: Option<u32>) -> bool {
+    let mut hook = hook_state();
+    hook.starting = false;
+    match id {
+        Some(id) if hook.wanted => {
+            hook.thread = Some(id);
+            true
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -90,16 +118,16 @@ thread_local! {
     static RING: RefCell<Option<Ring>> = const { RefCell::new(None) };
 }
 
-/// Hook thread body. Sends its thread id once its message queue exists, or
-/// `None` when the hook could not be installed.
-fn run(colour: u32, ready: mpsc::Sender<Option<u32>>) {
+/// Hook thread body. Reports its thread id once the hook is in, or `None`
+/// when it could not be installed.
+fn run(colour: u32) {
     // SAFETY: plain Win32 calls on this thread's own window, hook and queue.
     unsafe {
         let mut msg = MSG::default();
         // Create the queue before anyone can post WM_QUIT to it.
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
         let Some(window) = ring_window() else {
-            let _ = ready.send(None);
+            report_ready(None);
             return;
         };
         let instance = GetModuleHandleW(None)
@@ -110,7 +138,7 @@ fn run(colour: u32, ready: mpsc::Sender<Option<u32>>) {
             Err(error) => {
                 tracing::error!(%error, "install WH_MOUSE_LL");
                 let _ = DestroyWindow(window);
-                let _ = ready.send(None);
+                report_ready(None);
                 return;
             }
         };
@@ -124,9 +152,10 @@ fn run(colour: u32, ready: mpsc::Sender<Option<u32>>) {
                 started: None,
             })
         });
-        let _ = ready.send(Some(GetCurrentThreadId()));
-        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            DispatchMessageW(&msg);
+        if report_ready(Some(GetCurrentThreadId())) {
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                DispatchMessageW(&msg);
+            }
         }
         let _ = UnhookWindowsHookEx(hook);
         RING.with_borrow_mut(|ring| *ring = None);
@@ -138,6 +167,13 @@ unsafe fn ring_window() -> Option<HWND> {
     unsafe extern "system" fn proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         if message == WM_TIMER {
             step();
+            return LRESULT(0);
+        }
+        if message == WM_CLICK {
+            start(POINT {
+                x: w.0 as i32,
+                y: l.0 as i32,
+            });
             return LRESULT(0);
         }
         unsafe { DefWindowProcW(window, message, w, l) }
@@ -178,7 +214,24 @@ unsafe extern "system" fn hook_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT 
     if code >= 0 && press {
         // SAFETY: for WH_MOUSE_LL, lParam points at an MSLLHOOKSTRUCT.
         let at = unsafe { (*(l.0 as *const MSLLHOOKSTRUCT)).pt };
-        start(at);
+        // Only post the point: drawing here would hold up every mouse click
+        // on the system until the ring is painted.
+        let window = RING.with(|ring| {
+            ring.try_borrow()
+                .ok()
+                .and_then(|ring| ring.as_ref().map(|ring| ring.window))
+        });
+        if let Some(window) = window {
+            // SAFETY: our own window on this thread; coordinates fit WPARAM/LPARAM.
+            let _ = unsafe {
+                PostMessageW(
+                    Some(window),
+                    WM_CLICK,
+                    WPARAM(at.x as isize as usize),
+                    LPARAM(at.y as isize),
+                )
+            };
+        }
     }
     unsafe { CallNextHookEx(None, code, w, l) }
 }

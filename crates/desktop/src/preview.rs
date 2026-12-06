@@ -114,11 +114,17 @@ struct Slot(Option<WindowHandle<PreviewView>>);
 
 impl Global for Slot {}
 
-/// Close the preview when it shows `trashed` (already resolved).
-pub fn close_if_showing(trashed: &Path, cx: &mut App) {
+/// The file the preview shows, if it is open.
+pub fn showing(cx: &mut App) -> Option<PathBuf> {
+    let handle = cx.try_global::<Slot>().and_then(|slot| slot.0)?;
+    handle.read(cx).ok().map(|view| view.path.clone())
+}
+
+/// Close the preview while it still shows exactly `shown`.
+pub fn close_if_showing(shown: &Path, cx: &mut App) {
     if let Some(handle) = cx.try_global::<Slot>().and_then(|slot| slot.0) {
         let _ = handle.update(cx, |view, window, _cx| {
-            if crate::trash::same_file(trashed, &view.path) {
+            if view.path == shown {
                 view.stop_video(window);
                 window.remove_window();
             }
@@ -548,12 +554,17 @@ impl PreviewView {
     fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // FFmpeg holds the file open, and Windows will not recycle it then.
         self.stop_video(window);
-        if let Err(error) = crate::trash::trash_capture(&self.path, cx) {
-            tracing::error!(%error, path = %self.path.display(), "delete capture");
-            return;
-        }
-        cx.emit(PreviewEvent::Deleted(self.path.clone()));
-        window.remove_window();
+        // The trash closes this window itself once the file is gone (it is
+        // the preview of that file); here only the gallery is told.
+        let path = self.path.clone();
+        let task = crate::trash::trash_capture(&path, cx);
+        cx.spawn(async move |this, cx| match task.await {
+            Ok(()) => {
+                let _ = this.update(cx, |_, cx| cx.emit(PreviewEvent::Deleted(path)));
+            }
+            Err(error) => tracing::error!(%error, path = %path.display(), "delete capture"),
+        })
+        .detach();
     }
 
     /// Esc first puts a moved trim back; on an untouched one it closes.

@@ -31,7 +31,7 @@ use windows::Win32::{
 use windows::core::{HSTRING, PCSTR, w};
 
 use crate::i18n::t;
-use crate::platform::{exclude_from_capture, work_area};
+use crate::platform::{exclude_from_capture, place_window, work_area};
 use crate::theme;
 
 const MIN_ZOOM: f32 = 0.1;
@@ -115,7 +115,7 @@ pub fn open_pin(
             })),
             titlebar: None,
             focus: true,
-            show: crate::platform::OPEN_SHOWN,
+            show: true,
             kind: WindowKind::PopUp,
             is_movable: true,
             is_resizable: false,
@@ -144,16 +144,12 @@ pub fn open_pin(
     }
     let handle = handle?;
     if let Some(hwnd) = handle.update(cx, |_, window, _| hwnd(window))? {
-        crate::platform::show_placed(
-            cx,
+        place_window(
             hwnd,
-            (
-                x.round() as i32,
-                y.round() as i32,
-                width as i32,
-                height as i32,
-            ),
-            true,
+            x.round() as i32,
+            y.round() as i32,
+            width as i32,
+            height as i32,
         );
         exclude_from_capture(hwnd);
     }

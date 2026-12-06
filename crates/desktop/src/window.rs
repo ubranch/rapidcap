@@ -295,7 +295,7 @@ impl MainWindow {
                     if this
                         .saved
                         .as_ref()
-                        .is_some_and(|saved| crate::trash::same_file(trashed, &saved.path))
+                        .is_some_and(|saved| &saved.path == trashed)
                     {
                         this.saved = None;
                         cx.notify();
@@ -2424,17 +2424,11 @@ pub fn open_main_window(
     // half-screen default wins the race about one launch in five.
     if let Some(hwnd) = handle.update(cx, |_view, window, _cx| panel_hwnd(window))? {
         remember_main_window(hwnd);
-        // Spawned behind the resize task so it runs after it, and outside the
-        // App update that opened the window: its SetWindowPos sends WM_SIZE
-        // straight into GPUI, which cannot borrow the app in here.
-        cx.spawn(async move |_cx| {
-            // Lock first: dropping `WS_THICKFRAME` changes the frame, and a
-            // size measured against the old frame left a strip of empty body
-            // under the footer.
-            lock_window_size();
-            place_main_window(theme::scaled(theme::PANEL_W), theme::scaled(theme::PANEL_H));
-        })
-        .detach();
+        // Lock first: dropping `WS_THICKFRAME` changes the frame, and a size
+        // measured against the old frame left a strip of empty body under the
+        // footer.
+        lock_window_size();
+        place_main_window(theme::scaled(theme::PANEL_W), theme::scaled(theme::PANEL_H));
     }
     Ok(handle)
 }

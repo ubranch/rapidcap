@@ -21,8 +21,8 @@ use crate::{
     icons::Icon,
     motion,
     platform::{
-        exclude_from_capture, monitor_containing, monitor_under_cursor, remembered_region,
-        virtual_screen,
+        exclude_from_capture, monitor_containing, monitor_under_cursor, place_window,
+        remembered_region, virtual_screen,
         window_rects::{self, WindowRect},
     },
     theme,
@@ -436,37 +436,12 @@ impl RegionOverlay {
         self.close(window, cx);
     }
 
-    /// Close once, whoever asks first. On Windows the window is hidden from
-    /// the window thread before GPUI removes it: removing the active window
-    /// straight away made Windows deliver its deactivation to a window GPUI
-    /// had already dropped ("window not found").
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Close once, whoever asks first: the cancel/commit path and the state
+    /// observer can both ask, and a second removal is GPUI's "window not found".
+    fn close(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.closing, true) {
             return;
         }
-        #[cfg(windows)]
-        if let Some(hwnd) = panel_hwnd(window) {
-            crate::platform::hide_window_later(hwnd);
-            let flushed = crate::platform::window_thread_flushed();
-            let handle = gpui::Window::window_handle(window);
-            // App-level, not `spawn_in`: a window-bound task touches the window
-            // to resume, and by then it may be gone. Removed only if it still
-            // exists, so a commit that already tore it down is a no-op.
-            cx.spawn(async move |_this, cx| {
-                let _ = cx
-                    .background_executor()
-                    .spawn(async move { flushed.recv() })
-                    .await;
-                cx.update(|cx| {
-                    if cx.windows().contains(&handle) {
-                        let _ = handle.update(cx, |_, window, _| window.remove_window());
-                    }
-                });
-            })
-            .detach();
-            return;
-        }
-        let _ = cx;
         window.remove_window();
     }
 
@@ -517,7 +492,7 @@ impl RegionOverlay {
     /// In the ruler: `W x H` of the box, or of the hovered lines.
     fn copy_hex(&mut self, _: &CopyHex, window: &mut Window, cx: &mut Context<Self>) {
         if self.kind == CaptureKind::Measure {
-            self.copy_measure(window);
+            self.copy_measure(window, cx);
             return;
         }
         let (x, y) = physical_point(
@@ -533,7 +508,7 @@ impl RegionOverlay {
     /// Ruler copy: `W x H` of the box or the hovered lines, measured at key
     /// time, through the app's own Win32 clipboard writer (the one Copy text
     /// uses) rather than GPUI's.
-    fn copy_measure(&mut self, window: &Window) {
+    fn copy_measure(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(measured) = self.measure(window) else {
             tracing::warn!("measure copy: nothing measured under the pointer");
             return;
@@ -544,10 +519,15 @@ impl RegionOverlay {
             return;
         }
         let text = size_label(w, h);
-        match rapidcap_capture::write_clipboard_text(&text) {
-            Ok(()) => tracing::info!("measure copied {text}"),
-            Err(error) => tracing::warn!(%error, "measure copy: clipboard write failed"),
-        }
+        // Measured here; written off the UI thread, since OpenClipboard can
+        // wait on whichever app holds the clipboard.
+        cx.background_spawn(async move {
+            match rapidcap_capture::write_clipboard_text(&text) {
+                Ok(()) => tracing::info!("measure copied {text}"),
+                Err(error) => tracing::warn!(%error, "measure copy: clipboard write failed"),
+            }
+        })
+        .detach();
     }
 
     /// Arrows: one physical pixel; Shift: ten. Moves the drag's free corner
@@ -614,7 +594,7 @@ impl Render for RegionOverlay {
                         && !(m.control || m.alt || m.platform)
                     {
                         tracing::info!(key = %key.key, "measure copy key");
-                        this.copy_measure(window);
+                        this.copy_measure(window, cx);
                         cx.stop_propagation();
                     }
                 }))
@@ -1284,14 +1264,6 @@ fn set_transitions(hwnd: windows::Win32::Foundation::HWND, on: bool) {
 /// back), every other window - Preview, Editor - shown as it was, unfocused.
 #[cfg(windows)]
 pub(crate) fn reminimize(hidden: &[isize]) {
-    // Off the UI thread: a minimize resizes the panel, and the WM_SIZE it
-    // sends would land inside the App update that froze the screen.
-    let hidden = hidden.to_vec();
-    crate::platform::on_window_thread(move || reminimize_now(&hidden));
-}
-
-#[cfg(windows)]
-fn reminimize_now(hidden: &[isize]) {
     use windows::Win32::{
         Foundation::HWND,
         UI::WindowsAndMessaging::{SW_SHOWMINNOACTIVE, SW_SHOWNA, ShowWindow},
@@ -1390,7 +1362,7 @@ pub fn open_region_overlay(
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
             focus: true,
-            show: crate::platform::OPEN_SHOWN,
+            show: true,
             kind: WindowKind::PopUp,
             is_movable: false,
             is_resizable: false,
@@ -1414,16 +1386,12 @@ pub fn open_region_overlay(
     // display, and no logical rectangle describes a desktop whose displays run
     // at different scales.
     if let Some(hwnd) = handle.update(cx, |_view, window, _cx| panel_hwnd(window))? {
-        crate::platform::show_placed(
-            cx,
+        place_window(
             hwnd,
-            (
-                placement.x,
-                placement.y,
-                placement.width as i32,
-                placement.height as i32,
-            ),
-            true,
+            placement.x,
+            placement.y,
+            placement.width as i32,
+            placement.height as i32,
         );
         // The screenshot is taken 40ms after this window asks to close, which is
         // a bet on how long the compositor takes to stop drawing it. macOS lost
@@ -1968,7 +1936,7 @@ pub fn open_recording_hud(
             })),
             titlebar: None,
             focus: true,
-            show: crate::platform::OPEN_SHOWN,
+            show: true,
             kind: WindowKind::PopUp,
             is_movable: false,
             is_resizable: false,
@@ -1989,16 +1957,12 @@ pub fn open_recording_hud(
         // Rounded, not truncated. A pill centred at 707.5 truncates to 707 and
         // sits a pixel left of the region it belongs to, which is visible next
         // to a selection rectangle drawn on the exact boundary.
-        crate::platform::show_placed(
-            cx,
+        place_window(
             hwnd,
-            (
-                x.round() as i32,
-                y.round() as i32,
-                width.round() as i32,
-                height.round() as i32,
-            ),
-            true,
+            x.round() as i32,
+            y.round() as i32,
+            width.round() as i32,
+            height.round() as i32,
         );
         // The bar is up for the whole take, over the region being recorded, so
         // without this it is in the file.
@@ -2121,7 +2085,7 @@ fn open_countdown_badge(
             })),
             titlebar: None,
             focus: false,
-            show: crate::platform::OPEN_SHOWN,
+            show: true,
             kind: WindowKind::PopUp,
             is_movable: false,
             is_resizable: false,
@@ -2154,16 +2118,12 @@ fn open_countdown_badge(
         },
     )?;
     if let Some(hwnd) = handle.update(cx, |_view, window, _cx| panel_hwnd(window))? {
-        crate::platform::show_placed(
-            cx,
+        place_window(
             hwnd,
-            (
-                x.round() as i32,
-                y.round() as i32,
-                side.round() as i32,
-                side.round() as i32,
-            ),
-            false,
+            x.round() as i32,
+            y.round() as i32,
+            side.round() as i32,
+            side.round() as i32,
         );
         // Over the region being recorded, so it must stay out of the file.
         exclude_from_capture(hwnd);

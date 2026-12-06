@@ -18,7 +18,9 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use crate::controller::AppController;
 use crate::gallery::{Kind, copy_capture};
 use crate::i18n::t;
-use crate::platform::{exclude_from_capture, open_path, reveal_path, set_no_activate, work_area};
+use crate::platform::{
+    exclude_from_capture, open_path, place_window, reveal_path, set_no_activate, work_area,
+};
 use crate::{controls, preview, theme, thumbs};
 
 const WIDTH: f32 = 320.0;
@@ -99,7 +101,7 @@ fn show(cx: &mut App, output: &SavedOutput, thumb_dir: PathBuf) -> anyhow::Resul
             })),
             titlebar: None,
             focus: false,
-            show: crate::platform::OPEN_SHOWN,
+            show: true,
             kind: WindowKind::PopUp,
             is_movable: false,
             is_resizable: false,
@@ -112,16 +114,12 @@ fn show(cx: &mut App, output: &SavedOutput, thumb_dir: PathBuf) -> anyhow::Resul
     )?;
     if let Some(hwnd) = handle.update(cx, |_, window, _| hwnd(window))? {
         set_no_activate(hwnd);
-        crate::platform::show_placed(
-            cx,
+        place_window(
             hwnd,
-            (
-                x.round() as i32,
-                y.round() as i32,
-                width.round() as i32,
-                height.round() as i32,
-            ),
-            false,
+            x.round() as i32,
+            y.round() as i32,
+            width.round() as i32,
+            height.round() as i32,
         );
         exclude_from_capture(hwnd);
     }
@@ -323,7 +321,7 @@ pub fn show_message(cx: &mut App, title: String, url: Option<String>) -> anyhow:
             })),
             titlebar: None,
             focus: false,
-            show: crate::platform::OPEN_SHOWN,
+            show: true,
             kind: WindowKind::PopUp,
             is_movable: false,
             is_resizable: false,
@@ -336,16 +334,12 @@ pub fn show_message(cx: &mut App, title: String, url: Option<String>) -> anyhow:
     )?;
     if let Some(hwnd) = handle.update(cx, |_, window, _| hwnd(window))? {
         set_no_activate(hwnd);
-        crate::platform::show_placed(
-            cx,
+        place_window(
             hwnd,
-            (
-                x.round() as i32,
-                y.round() as i32,
-                width.round() as i32,
-                height.round() as i32,
-            ),
-            false,
+            x.round() as i32,
+            y.round() as i32,
+            width.round() as i32,
+            height.round() as i32,
         );
         exclude_from_capture(hwnd);
     }

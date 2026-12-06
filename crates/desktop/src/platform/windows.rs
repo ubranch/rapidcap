@@ -59,12 +59,12 @@ use windows::{
                 GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_NOTOPMOST,
                 HWND_TOPMOST, LWA_ALPHA, RegisterClassW, SM_CXSMICON, SM_CXVIRTUALSCREEN,
                 SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_RESTORE,
-                SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-                SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
-                SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW,
-                SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WNDCLASSW, WS_CAPTION,
-                WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-                WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+                SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetLayeredWindowAttributes,
+                SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+                WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED,
+                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+                WS_MAXIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
             },
         },
     },
@@ -197,55 +197,6 @@ pub fn remember_main_window(handle: isize) {
 
 pub fn panel_handle() -> Option<isize> {
     PANEL.get().copied()
-}
-
-/// Run `job` on one worker thread, in the order queued.
-///
-/// `ShowWindow`/`SetWindowPos` on a GPUI window send WM_SIZE/WM_MOVE to its
-/// window procedure at once. Called from GPUI code, that is inside an App
-/// update, and GPUI's handler logs "RefCell already borrowed" and drops the
-/// event. Called from another thread, the same calls are delivered when the
-/// UI thread next pumps messages - after the update - and the worker waits
-/// for each one, so the order of the calls is kept.
-pub(crate) fn on_window_thread(job: impl FnOnce() + Send + 'static) {
-    type Job = Box<dyn FnOnce() + Send>;
-    static QUEUE: std::sync::Mutex<Option<std::sync::mpsc::Sender<Job>>> =
-        std::sync::Mutex::new(None);
-    let mut queue = QUEUE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let sender = queue.get_or_insert_with(|| {
-        let (sender, receiver) = std::sync::mpsc::channel::<Job>();
-        let _ = thread::Builder::new()
-            .name("window-ops".into())
-            .spawn(move || {
-                for job in receiver {
-                    job();
-                }
-            });
-        sender
-    });
-    let _ = sender.send(Box::new(job));
-}
-
-/// Resolves once every job queued on the window thread before it has run.
-/// Wait on it off the UI thread (a background task): the UI thread has to
-/// keep pumping messages for those jobs to finish.
-pub(crate) fn window_thread_flushed() -> std::sync::mpsc::Receiver<()> {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    on_window_thread(move || {
-        let _ = sender.send(());
-    });
-    receiver
-}
-
-/// Hide a window from the window thread, so the deactivation and hide it
-/// sends reach GPUI after the current update and while the window is still
-/// registered.
-pub(crate) fn hide_window_later(handle: isize) {
-    on_window_thread(move || unsafe {
-        let _ = ShowWindow(HWND(handle as *mut _), SW_HIDE);
-    });
 }
 
 fn panel() -> Option<HWND> {
@@ -423,10 +374,6 @@ pub fn window_drag_grab() -> Option<(i32, i32)> {
 /// help either; it is implemented for Wayland and X11 only and does nothing at
 /// all on Windows.
 pub fn drag_main_window(grab: (i32, i32)) {
-    on_window_thread(move || drag_now(grab));
-}
-
-fn drag_now(grab: (i32, i32)) {
     let Some(window) = panel() else { return };
     let mut cursor = POINT::default();
     if unsafe { GetCursorPos(&mut cursor) }.is_err() {
@@ -465,13 +412,11 @@ pub fn set_panel_recordable(recordable: bool) {
 }
 
 pub fn hide_main_window() {
-    on_window_thread(|| {
-        if let Some(window) = panel() {
-            unsafe {
-                let _ = ShowWindow(window, SW_HIDE);
-            }
+    if let Some(window) = panel() {
+        unsafe {
+            let _ = ShowWindow(window, SW_HIDE);
         }
-    });
+    }
 }
 
 /// Put the panel back on screen.
@@ -486,10 +431,6 @@ pub fn hide_main_window() {
 /// documented way to at least get the window in front of the user, which is
 /// what "Show" on a tray menu is asking for.
 pub fn show_main_window() {
-    on_window_thread(show_now);
-}
-
-fn show_now() {
     let Some(window) = panel() else {
         activate_existing_window();
         return;
@@ -933,46 +874,6 @@ pub fn work_area(region: Option<&PhysicalRegion>) -> Option<(PhysicalRegion, f32
         },
         dpi_x as f32 / 96.0,
     ))
-}
-
-/// Show a window opened hidden, once it is where it belongs.
-pub fn show_window(handle: isize, activate: bool) {
-    let window = HWND(handle as *mut _);
-    unsafe {
-        let _ = ShowWindow(window, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
-        if activate {
-            force_foreground(window);
-        }
-    }
-}
-
-/// `SetForegroundWindow`, and when Windows refuses it (a hotkey fired while
-/// another app held the foreground), the standard fallback: join the
-/// foreground thread's input queue for the call, so the switch is allowed.
-fn force_foreground(window: HWND) {
-    use windows::Win32::{
-        System::Threading::{AttachThreadInput, GetCurrentThreadId},
-        UI::WindowsAndMessaging::{BringWindowToTop, GetForegroundWindow},
-    };
-    unsafe {
-        let _ = SetForegroundWindow(window);
-        let front = GetForegroundWindow();
-        if front == window {
-            return;
-        }
-        let theirs = GetWindowThreadProcessId(front, None);
-        let ours = GetCurrentThreadId();
-        let attached =
-            theirs != 0 && theirs != ours && AttachThreadInput(ours, theirs, true).as_bool();
-        let _ = BringWindowToTop(window);
-        let _ = SetForegroundWindow(window);
-        if attached {
-            let _ = AttachThreadInput(ours, theirs, false);
-        }
-        if GetForegroundWindow() != window {
-            tracing::warn!("could not bring the RapidCap window to the foreground");
-        }
-    }
 }
 
 /// Mark a window as never taking activation, so clicks on it leave focus

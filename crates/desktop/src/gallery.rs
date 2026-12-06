@@ -569,11 +569,14 @@ impl GalleryView {
             if self.leaving.contains(&path) {
                 continue;
             }
-            if let Err(error) = crate::trash::trash_capture(&path, cx) {
-                tracing::error!(%error, path = %path.display(), "delete capture");
-                continue;
-            }
-            self.leave(path, cx);
+            let task = crate::trash::trash_capture(&path, cx);
+            cx.spawn(async move |this, cx| match task.await {
+                Ok(()) => {
+                    let _ = this.update(cx, |this, cx| this.leave(path, cx));
+                }
+                Err(error) => tracing::error!(%error, path = %path.display(), "delete capture"),
+            })
+            .detach();
         }
     }
 
