@@ -34,7 +34,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui::{App, AppContext as _};
+use gpui::{App, AppContext as _, Entity, WindowHandle};
 use gpui_platform::application;
 use rapidcap_capture::{
     AppPaths, CaptureCommand, CaptureKind, CaptureState, CaptureTarget, RecordingSession,
@@ -157,8 +157,7 @@ fn main() -> anyhow::Result<()> {
         let recording_hud = Rc::new(RefCell::new(None));
         // Bumped by every delayed-still countdown; see that arm.
         let still_countdown = Rc::new(std::cell::Cell::new(0u64));
-        let main_window =
-            open_main_window(cx, controller.clone(), !silent).expect("open RapidCap main window");
+        let main_window = open_main_window_when_ready(cx, &controller, !silent);
         let recording_window = main_window;
         // RAPIDCAP_SCREEN=settings|gallery|preview:<file>|editor:<file> opens
         // straight on that screen, so a screenshot of each one can be taken
@@ -908,6 +907,40 @@ fn main() -> anyhow::Result<()> {
         }
     });
     Ok(())
+}
+
+/// Opens the panel, waiting while the GPU cannot make a renderer.
+///
+/// With the session locked and no monitor attached, Windows refuses the
+/// DirectX swap chain (`DXGI_ERROR_NOT_CURRENTLY_AVAILABLE`) until a display
+/// comes back. A panic there made a login-started RapidCap exit silently. No
+/// window exists yet, so blocking this thread holds up nothing on screen.
+fn open_main_window_when_ready(
+    cx: &mut App,
+    controller: &Entity<AppController>,
+    show: bool,
+) -> WindowHandle<window::MainWindow> {
+    let mut last_log: Option<Instant> = None;
+    loop {
+        match open_main_window(cx, controller.clone(), show) {
+            Ok(handle) => {
+                if last_log.is_some() {
+                    tracing::info!("main window opened after the renderer became available");
+                }
+                return handle;
+            }
+            Err(error) => {
+                if last_log.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+                    tracing::warn!(
+                        error = format!("{error:#}"),
+                        "cannot open the main window yet; retrying every 5 s"
+                    );
+                    last_log = Some(Instant::now());
+                }
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        }
+    }
 }
 
 /// Put the panel out of the way for the length of a recording.
