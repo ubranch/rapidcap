@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Manual rerun: `gh workflow run CI --ref main`, e.g. after a run that
+  # GitHub failed to start (startup_failure cannot be retried).
+  workflow_dispatch:
 
 env:
   # Builds stay in the workspace's git-ignored target/, as on the dev machines.
