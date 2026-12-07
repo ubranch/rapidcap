@@ -39,9 +39,12 @@ use gpui_platform::application;
 use rapidcap_capture::{
     AppPaths, CaptureCommand, CaptureKind, CaptureState, CaptureTarget, RecordingSession,
     ScreenshotError, SettingsStore, add_clipboard_file, capture_screenshot, save_capture,
-    take_frozen, take_frozen_crop, write_clipboard, write_clipboard_bgra, write_clipboard_file,
+    take_frozen, write_clipboard, write_clipboard_bgra, write_clipboard_file,
     write_clipboard_image,
 };
+// Only Copy text and Pin crop the held frame without saving; both are Windows-only.
+#[cfg(windows)]
+use rapidcap_capture::take_frozen_crop;
 
 #[cfg(target_os = "macos")]
 use crate::window::close_on_exit_request;
