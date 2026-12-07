@@ -28,8 +28,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
-    IDXGIResource,
+    DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
+    IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::System::Performance::QueryPerformanceCounter;
 use windows::core::Interface;
@@ -62,6 +62,12 @@ unsafe impl Send for Outputs {}
 
 static CACHE: Mutex<Option<Outputs>> = Mutex::new(None);
 
+/// After a failed `open`, duplication is not tried again before this instant.
+/// Opening duplicates every output (tens of ms), so retrying it on each
+/// hotkey while it keeps failing made every overlay that much slower.
+static RETRY_AT: Mutex<Option<Instant>> = Mutex::new(None);
+const RETRY_AFTER: Duration = Duration::from_secs(10);
+
 /// Grab `bounds` through duplication, or say why not.
 ///
 /// `hid_windows`: RapidCap hid windows right before this call, so the grab
@@ -77,14 +83,33 @@ pub fn grab(bounds: &PhysicalRegion, hid_windows: bool) -> Result<RawFrame, Reas
     };
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if cache.is_none() {
-        *cache = Some(open()?);
+        let mut retry_at = RETRY_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if retry_at.is_some_and(|at| Instant::now() < at) {
+            return Err("duplication failed recently");
+        }
+        match open() {
+            Ok(outputs) => {
+                *retry_at = None;
+                *cache = Some(outputs);
+            }
+            Err(reason) => {
+                *retry_at = Some(Instant::now() + RETRY_AFTER);
+                return Err(reason);
+            }
+        }
     }
     match stitch(cache.as_mut().unwrap(), bounds, after) {
         Ok(frame) => Ok(frame),
         Err(Fail::Keep(reason)) => Err(reason),
         Err(Fail::Drop(reason)) => {
-            // Recreate next time: ACCESS_LOST, mode changes, bad state.
+            // Recreate next time: ACCESS_LOST right away (lock screen, UAC,
+            // mode change), anything else only after the retry pause, so a
+            // duplication that keeps failing does not cost every grab.
             *cache = None;
+            if reason != "access lost" {
+                *RETRY_AT.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Instant::now() + RETRY_AFTER);
+            }
             Err(reason)
         }
     }
@@ -114,25 +139,30 @@ fn open() -> Result<Outputs, Reason> {
                 let (Some(device), Some(context)) = (&device, &context) else {
                     return Err("no d3d11 device");
                 };
-                let dup = output
-                    .cast::<IDXGIOutput1>()
-                    .map_err(|_| "no IDXGIOutput1")?
-                    .DuplicateOutput(device)
-                    .map_err(|e| {
-                        if e.code() == DXGI_ERROR_UNSUPPORTED {
-                            "output does not support duplication"
-                        } else {
-                            "DuplicateOutput failed"
-                        }
-                    })?;
+                // `DuplicateOutput1` asking for BGRA8 makes Windows convert
+                // an HDR (FP16) desktop to SDR for us; plain `DuplicateOutput`
+                // would hand out FP16 frames, so HDR fell back to GDI.
+                let dup = match output.cast::<IDXGIOutput5>() {
+                    Ok(output5) => {
+                        output5.DuplicateOutput1(device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM])
+                    }
+                    Err(_) => output
+                        .cast::<IDXGIOutput1>()
+                        .map_err(|_| "no IDXGIOutput1")?
+                        .DuplicateOutput(device),
+                }
+                .map_err(|e| {
+                    if e.code() == DXGI_ERROR_UNSUPPORTED {
+                        "output does not support duplication"
+                    } else {
+                        "DuplicateOutput failed"
+                    }
+                })?;
                 let mode = dup.GetDesc();
                 if mode.Rotation != DXGI_MODE_ROTATION_IDENTITY
                     && mode.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED
                 {
                     return Err("rotated output");
-                }
-                if mode.ModeDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
-                    return Err("non-BGRA8 desktop format (HDR?)");
                 }
                 let r = desc.DesktopCoordinates;
                 outputs.push(Output {

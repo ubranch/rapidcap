@@ -113,6 +113,7 @@ fn main() -> anyhow::Result<()> {
     fs::create_dir_all(&paths.log_dir)?;
     fs::create_dir_all(&paths.capture_root)?;
     prune_logs(&paths.log_dir, 7)?;
+    install_crash_log(&paths.log_dir);
 
     let file = tracing_appender::rolling::daily(&paths.log_dir, "rapidcap.log");
     let (writer, _log_guard) = tracing_appender::non_blocking(file);
@@ -1022,6 +1023,41 @@ fn prune_logs(directory: &Path, keep: usize) -> std::io::Result<()> {
         fs::remove_file(entry.path())?;
     }
     Ok(())
+}
+
+/// Panics append to `crash.log` next to the daily logs, written on the spot.
+///
+/// The tracing writer is non-blocking, and a panic inside a window procedure
+/// aborts the process (it cannot unwind into Win32), so both the message and
+/// the last buffered log lines were lost: the app just vanished. The file
+/// starts over once it passes 256 KB.
+fn install_crash_log(directory: &Path) {
+    use std::io::Write as _;
+    let path = directory.join("crash.log");
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        let thread = std::thread::current();
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        let fresh = fs::metadata(&path).is_ok_and(|meta| meta.len() > 256 * 1024);
+        if let Ok(mut file) = fs::OpenOptions::new()
+            .create(true)
+            .append(!fresh)
+            .write(true)
+            .truncate(fresh)
+            .open(&path)
+        {
+            let _ = writeln!(
+                file,
+                "=== unix {unix} v{} thread '{}': {info}\n{backtrace}\n",
+                env!("CARGO_PKG_VERSION"),
+                thread.name().unwrap_or("?"),
+            );
+        }
+        default(info);
+    }));
 }
 
 /// What a Copy text or Pin capture produced off the UI thread.
