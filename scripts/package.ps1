@@ -29,7 +29,7 @@ if (Test-Path -LiteralPath $dist) {
 }
 New-Item -ItemType Directory -Path $dist | Out-Null
 
-Copy-Item -LiteralPath 'D:\build\rapidcap-target\release\RapidCap.exe' -Destination $dist
+Copy-Item -LiteralPath 'D:\rapidcap-work\target\release\RapidCap.exe' -Destination $dist
 Copy-Item -LiteralPath (Join-Path $payload 'bin\ffmpeg.exe') -Destination $dist
 Copy-Item -LiteralPath (Join-Path $payload 'LICENSE.txt') -Destination (Join-Path $dist 'FFMPEG-LICENSE.txt')
 Copy-Item -LiteralPath (Join-Path $payload 'BUILD.txt') -Destination (Join-Path $dist 'FFMPEG-BUILD.txt')
