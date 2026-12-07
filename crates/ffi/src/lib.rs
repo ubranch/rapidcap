@@ -271,15 +271,15 @@ pub unsafe extern "C" fn rc_hold_frozen(
     }
     let length = stride as usize * height as usize;
     let bytes = unsafe { std::slice::from_raw_parts(bgra, length) }.to_vec();
-    hold_frozen(Arc::new(FrozenScreen {
-        bounds: region(x, y, width, height),
-        frame: RawFrame {
+    hold_frozen(Arc::new(FrozenScreen::new(
+        region(x, y, width, height),
+        RawFrame {
             bytes,
             width,
             height,
             stride,
         },
-    }));
+    )));
     into_c(json!({}))
 }
 

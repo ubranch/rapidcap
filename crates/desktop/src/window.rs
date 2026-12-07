@@ -523,6 +523,10 @@ impl MainWindow {
         if self.screen == screen {
             return;
         }
+        if self.screen == Screen::Gallery {
+            self.gallery
+                .update(cx, |gallery, cx| gallery.forget_thumbs(window, cx));
+        }
         self.screen = screen;
         // Each screen has its own width as well as height, so Settings and
         // the gallery do not clip at the panel's 372. The platform call keeps

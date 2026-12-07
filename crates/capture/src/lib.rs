@@ -31,15 +31,15 @@ pub use annotate::{
     edited_path, render, save_rendered, text_extent,
 };
 pub use clipboard::{
-    ClipboardError, add_clipboard_file, write_clipboard, write_clipboard_file,
-    write_clipboard_image, write_clipboard_text,
+    ClipboardError, add_clipboard_file, write_clipboard, write_clipboard_bgra,
+    write_clipboard_file, write_clipboard_image, write_clipboard_text,
 };
 #[cfg(windows)]
 pub use clipboard::{clipboard_sequence, write_clipboard_text_if};
 pub use extract::{decode_qr, is_url, join_lines, recognize_text};
 #[cfg(windows)]
 pub use frozen::freeze_screen;
-pub use frozen::{FrozenScreen, hold_frozen, release_frozen, take_frozen_crop};
+pub use frozen::{FrozenScreen, hold_frozen, release_frozen, take_frozen, take_frozen_crop};
 pub use geometry::{CaptureError, CaptureTarget, CapturedFrame, PhysicalRegion, RawFrame};
 pub use image_file::{ImageFileError, save_screenshot};
 pub use measure::{

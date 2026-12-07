@@ -5,6 +5,8 @@
 
 use std::fmt;
 
+use crate::measure::PixelGrid;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PhysicalRegion {
     pub x: i32,
@@ -69,6 +71,22 @@ pub struct CapturedFrame {
 }
 
 impl RawFrame {
+    pub fn crop_rgba(&self, crop: PhysicalRegion) -> Option<CapturedFrame> {
+        self.grid().crop_rgba(crop)
+    }
+
+    pub fn grid(&self) -> PixelGrid<'_> {
+        PixelGrid {
+            bytes: &self.bytes,
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+        }
+    }
+}
+
+impl PixelGrid<'_> {
+    /// `crop` (grid-local) as RGBA, `None` when it does not fit.
     pub fn crop_rgba(&self, crop: PhysicalRegion) -> Option<CapturedFrame> {
         if crop.x < 0
             || crop.y < 0

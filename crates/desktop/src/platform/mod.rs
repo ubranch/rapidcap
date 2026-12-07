@@ -904,6 +904,18 @@ fn tray_icon(state: TrayState) -> anyhow::Result<Icon> {
     Ok(Icon::from_rgba(tray::rgba(state, size), size, size)?)
 }
 
+/// When the last capture hotkey arrived, for the overlay's stage log.
+static HOTKEY_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Milliseconds since the last capture hotkey, once per press.
+pub(crate) fn take_hotkey_age_ms() -> Option<f64> {
+    HOTKEY_AT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+        .map(|at| at.elapsed().as_secs_f64() * 1000.0)
+}
+
 impl PlatformRuntime {
     pub fn start() -> anyhow::Result<Self> {
         let (sender, receiver) = async_channel::unbounded();
@@ -918,6 +930,10 @@ impl PlatformRuntime {
                 spec.hotkey()
                     .is_some_and(|hotkey| hotkey.id() == event.id())
             }) {
+                *HOTKEY_AT
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    Some(std::time::Instant::now());
                 let _ = hotkey_sender.try_send(PlatformEvent::Capture(spec.command));
             }
         }));

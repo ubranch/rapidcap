@@ -39,7 +39,8 @@ use gpui_platform::application;
 use rapidcap_capture::{
     AppPaths, CaptureCommand, CaptureKind, CaptureState, CaptureTarget, RecordingSession,
     ScreenshotError, SettingsStore, add_clipboard_file, capture_screenshot, save_capture,
-    take_frozen_crop, write_clipboard, write_clipboard_file, write_clipboard_image,
+    take_frozen, take_frozen_crop, write_clipboard, write_clipboard_bgra, write_clipboard_file,
+    write_clipboard_image,
 };
 
 #[cfg(target_os = "macos")]
@@ -121,6 +122,7 @@ fn main() -> anyhow::Result<()> {
     tracing::info!(
         schema_version = settings.schema_version,
         output = %paths.capture_root.display(),
+        since_process_created_ms = since_process_created_ms(),
         "RapidCap startup"
     );
 
@@ -329,7 +331,9 @@ fn main() -> anyhow::Result<()> {
                                 let grabbed = rapidcap_capture::freeze_screen(region);
                                 overlay::reminimize(&hidden);
                                 match grabbed {
-                                    Ok(screen) => rapidcap_capture::hold_frozen(Arc::new(screen)),
+                                    Ok(frame) => rapidcap_capture::hold_frozen(Arc::new(
+                                        rapidcap_capture::FrozenScreen::new(region.clone(), frame),
+                                    )),
                                     // A live capture now would see the windows
                                     // just shown again, so the shot fails instead.
                                     Err(error) if screenshot => {
@@ -408,21 +412,36 @@ fn main() -> anyhow::Result<()> {
                         // opened, so there is nothing to wait for. The live
                         // fallback waits 40 ms (over two 60 Hz frames) so DWM
                         // presents the desktop without the overlay.
-                        let frozen_frame = take_frozen_crop(&target);
-                        let frozen = frozen_frame.is_some();
-                        let frame = match frozen_frame {
+                        let grab = take_frozen(&target);
+                        let frozen = grab.is_some();
+                        // Pixels go on the clipboard first, the file after:
+                        // a failed save still leaves the shot pasteable.
+                        // Clipboard sequence of the early image-only write.
+                        let mut sequence = None;
+                        let mut clipboard_ms = None;
+                        let mut dib_ms = None;
+                        // The grab is BGRA, the clipboard's own layout: it
+                        // goes on before the RGBA crop the file needs.
+                        if copies && let Some((screen, local)) = &grab {
+                            let started = Instant::now();
+                            match write_clipboard_bgra(screen.grid(), local) {
+                                Ok(number) => sequence = Some(number),
+                                Err(error) => tracing::warn!(%error, "early clipboard image write failed"),
+                            }
+                            dib_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+                            clipboard_ms = Some(mouse_up.elapsed().as_millis());
+                        }
+                        let cropping = Instant::now();
+                        let frame = match grab.and_then(|(screen, local)| screen.grid().crop_rgba(local)) {
                             Some(frame) => frame,
                             None => {
                                 std::thread::sleep(Duration::from_millis(40));
                                 capture_screenshot(&target).map_err(ScreenshotError::from)?
                             }
                         };
-                        // Pixels go on the clipboard first, the file after:
-                        // a failed save still leaves the shot pasteable.
-                        // Clipboard sequence of the early image-only write.
-                        let mut sequence = None;
-                        let mut clipboard_ms = None;
-                        if copies {
+                        let crop_ms = cropping.elapsed().as_secs_f64() * 1000.0;
+                        let (width, height) = (frame.width, frame.height);
+                        if copies && !frozen {
                             match write_clipboard_image(&frame.rgba, frame.width, frame.height) {
                                 Ok(number) => sequence = Some(number),
                                 Err(error) => tracing::warn!(%error, "early clipboard image write failed"),
@@ -431,6 +450,7 @@ fn main() -> anyhow::Result<()> {
                         }
                         let saved = save_capture(frame, &target, &settings, &paths)?;
                         let saved_ms = mouse_up.elapsed().as_millis();
+                        let adding = Instant::now();
                         // Off means the file is the whole result, and the
                         // well reads "Saved" rather than "Copied" - which is
                         // what a `false` here already produces.
@@ -461,6 +481,12 @@ fn main() -> anyhow::Result<()> {
                         }
                         tracing::info!(
                             frozen,
+                            width,
+                            height,
+                            bytes = u64::from(width) * u64::from(height) * 4,
+                            crop_ms,
+                            dib_ms = ?dib_ms,
+                            add_file_ms = adding.elapsed().as_secs_f64() * 1000.0,
                             mouse_up_to_clipboard_ms = ?clipboard_ms,
                             mouse_up_to_saved_ms = saved_ms,
                             "screenshot timings"
@@ -633,7 +659,9 @@ fn main() -> anyhow::Result<()> {
                                 let grabbed = rapidcap_capture::freeze_screen(region);
                                 overlay::reminimize(&hidden);
                                 match grabbed {
-                                    Ok(screen) => rapidcap_capture::hold_frozen(Arc::new(screen)),
+                                    Ok(frame) => rapidcap_capture::hold_frozen(Arc::new(
+                                        rapidcap_capture::FrozenScreen::new(region.clone(), frame),
+                                    )),
                                     // A live grab now would see the windows just
                                     // shown again, or miss a monitor: fail instead.
                                     Err(error) => {
@@ -783,6 +811,14 @@ fn main() -> anyhow::Result<()> {
         toast::install(cx, controller.clone());
         #[cfg(windows)]
         pin::install(cx, controller.read(cx).paths().temp_dir.clone());
+        #[cfg(windows)]
+        {
+            let temp_dir = controller.read(cx).paths().temp_dir.clone();
+            std::thread::spawn(move || {
+                sweep_parts(&temp_dir);
+                warm_grab();
+            });
+        }
         let runtime = match PlatformRuntime::start() {
             Ok(runtime) => runtime,
             Err(error) => {
@@ -990,6 +1026,89 @@ fn prune_logs(directory: &Path, keep: usize) -> std::io::Result<()> {
 enum Extracted {
     Text(extract::Copied),
     Pin(std::path::PathBuf, u32, u32),
+}
+
+/// Milliseconds since the OS created this process: the part of startup that
+/// runs before the log exists.
+#[cfg(windows)]
+fn since_process_created_ms() -> Option<u64> {
+    use windows::Win32::{
+        Foundation::FILETIME,
+        System::{
+            SystemInformation::GetSystemTimeAsFileTime,
+            Threading::{GetCurrentProcess, GetProcessTimes},
+        },
+    };
+    let ticks =
+        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    let (mut created, mut exited, mut kernel, mut user) = Default::default();
+    // SAFETY: the pseudo-handle is always valid; the out-params are locals.
+    unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    }
+    .ok()?;
+    // FILETIME counts 100 ns ticks.
+    Some(ticks(unsafe { GetSystemTimeAsFileTime() }).saturating_sub(ticks(created)) / 10_000)
+}
+
+#[cfg(not(windows))]
+fn since_process_created_ms() -> Option<u64> {
+    None
+}
+
+/// Delete recording `.part` files a crash or hard exit left in `temp_dir`.
+/// Only those older than a day: a recording in another session may still
+/// be writing its own.
+#[cfg(windows)]
+fn sweep_parts(temp_dir: &std::path::Path) {
+    let Ok(entries) = fs::read_dir(temp_dir) else {
+        return;
+    };
+    let day = Duration::from_secs(24 * 60 * 60);
+    for entry in entries.flatten() {
+        let stale = entry
+            .metadata()
+            .ok()
+            .filter(|metadata| metadata.is_file())
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > day);
+        if stale && entry.file_name().to_string_lossy().contains(".part") {
+            match fs::remove_file(entry.path()) {
+                Ok(()) => {
+                    tracing::info!(path = %entry.path().display(), "removed orphaned part file")
+                }
+                Err(error) => {
+                    tracing::warn!(%error, path = %entry.path().display(), "remove orphaned part file")
+                }
+            }
+        }
+    }
+}
+
+/// One throwaway grab and window listing shortly after startup, so the first
+/// overlay does not pay for cold GDI and driver paths. Results are dropped;
+/// no window is made.
+#[cfg(windows)]
+fn warm_grab() {
+    std::thread::sleep(Duration::from_secs(2));
+    let started = Instant::now();
+    let grabbed = rapidcap_capture::freeze_screen(&platform::virtual_screen()).is_ok();
+    let grab_ms = started.elapsed().as_millis() as u64;
+    let windows = platform::window_rects::visible_windows().len();
+    tracing::info!(
+        grabbed,
+        grab_ms,
+        windows,
+        total_ms = started.elapsed().as_millis() as u64,
+        "warmed the screen grab"
+    );
 }
 
 #[cfg(test)]

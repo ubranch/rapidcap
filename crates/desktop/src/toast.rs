@@ -252,6 +252,7 @@ impl Render for Toast {
                     .on_click(cx.listener(|this, _, _, _| copy_capture(&this.path))),
             );
         div()
+            .image_cache(gpui::retain_all("toast-thumb"))
             .id("toast")
             .size_full()
             .flex()

@@ -305,6 +305,7 @@ impl Render for Pin {
         // The window is exactly the image; the 1 px border is drawn over its
         // edge, so nothing opaque is painted outside the picture.
         div()
+            .image_cache(gpui::retain_all("pin-image"))
             .id("pin")
             .track_focus(&self.focus)
             .relative()

@@ -1017,7 +1017,9 @@ impl PreviewView {
 impl Render for PreviewView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity().downgrade();
+        // Decoded images live as long as this window, not the process.
         theme::ui_text(div())
+            .image_cache(gpui::retain_all("preview-images"))
             .key_context("RapidCapPreview")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::close))

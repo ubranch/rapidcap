@@ -30,8 +30,8 @@ use chrono::{DateTime, Datelike as _, Local};
 use gpui::{
     Animation, AnimationExt as _, AnyElement, ClickEvent, Context, ElementId, Entity, FocusHandle,
     FontWeight, IntoElement, KeyDownEvent, Keystroke, Modifiers, ObjectFit, ParentElement as _,
-    Render, Role, ScrollHandle, SharedString, StyledImage as _, Window, div, ease_out_quint, img,
-    point, prelude::*, rgba,
+    Render, RetainAllImageCache, Role, ScrollHandle, SharedString, StyledImage as _, Window, div,
+    ease_out_quint, img, point, prelude::*, rgba,
 };
 use rapidcap_capture::{CaptureCommand, CaptureEvent, write_clipboard_file};
 
@@ -243,6 +243,8 @@ pub struct GalleryView {
     confirm: Option<Confirm>,
     /// The capture drive has less than [`LOW_DISK`] free.
     low_disk: bool,
+    /// Decoded thumbnails, dropped when the gallery is left.
+    thumbs: Entity<RetainAllImageCache>,
     _controller: gpui::Subscription,
     _saved: gpui::Subscription,
     /// Hears the preview window's deletes, so a capture trashed there fades
@@ -254,6 +256,7 @@ impl GalleryView {
     pub fn new(cx: &mut Context<Self>, controller: Entity<AppController>) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
+            thumbs: RetainAllImageCache::new(cx),
             scroll: ScrollHandle::new(),
             filter: Filter::All,
             captures: Vec::new(),
@@ -283,6 +286,12 @@ impl GalleryView {
 
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus_handle
+    }
+
+    /// Free the decoded thumbnails; the next visit decodes them again.
+    pub fn forget_thumbs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.thumbs
+            .update(cx, |thumbs, cx| thumbs.clear(window, cx));
     }
 
     /// Re-read the folder, then fill in its thumbnails.
@@ -846,6 +855,7 @@ impl GalleryView {
                     .bg(rgba(0xffffff0d))
                     .children(capture.thumb.as_ref().map(|thumb| {
                         img(thumb.image.clone())
+                            .image_cache(&self.thumbs)
                             .absolute()
                             .inset_0()
                             .size_full()

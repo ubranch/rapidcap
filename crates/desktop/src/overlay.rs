@@ -10,8 +10,7 @@ use gpui::{
 };
 use rapidcap_capture::{
     CaptureCommand, CaptureKind, CaptureState, CaptureTarget, DEFAULT_THRESHOLD, FrozenScreen,
-    PhysicalRegion, PixelGrid, distance_label, hold_frozen, measure_edges, release_frozen,
-    size_label,
+    PhysicalRegion, distance_label, hold_frozen, measure_edges, release_frozen, size_label,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -79,6 +78,8 @@ pub struct RegionOverlay {
     /// Set once the overlay has started closing, so the cancel/commit path
     /// and the state observer cannot both close it.
     closing: bool,
+    /// When `open_region_overlay` began; taken by the first render.
+    opened: Option<Instant>,
 }
 
 /// One ruler reading, physical virtual-screen pixels.
@@ -111,13 +112,7 @@ impl RegionOverlay {
         }
         let frozen = self.frozen.as_ref()?;
         let (x, y) = physical_point(self.pointer_or_mouse(window), &self.monitor, scale_factor);
-        let frame = &frozen.screen.frame;
-        let grid = PixelGrid {
-            bytes: &frame.bytes,
-            width: frame.width,
-            height: frame.height,
-            stride: frame.stride,
-        };
+        let grid = frozen.screen.grid();
         let (bx, by) = (frozen.screen.bounds.x, frozen.screen.bounds.y);
         let lx = u32::try_from(x - bx).ok()?;
         let ly = u32::try_from(y - by).ok()?;
@@ -221,6 +216,7 @@ impl RegionOverlay {
             focus_handle,
             _selection_ended: selection_ended,
             closing: false,
+            opened: None,
         }
     }
 
@@ -564,6 +560,16 @@ fn drag_end(start: Point<Pixels>, end: Point<Pixels>, modifiers: Modifiers) -> P
 
 impl Render for RegionOverlay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(opened) = self.opened.take() {
+            let first_render_ms = opened.elapsed().as_secs_f64() * 1000.0;
+            window.on_next_frame(move |_, _| {
+                tracing::info!(
+                    first_render_ms,
+                    next_frame_ms = opened.elapsed().as_secs_f64() * 1000.0,
+                    "overlay first frame"
+                );
+            });
+        }
         // Read live rather than cached: the overlay spans every display, so
         // Windows hands it the DPI of whichever one holds most of it, and that
         // arrives as a `WM_DPICHANGED` after the window is already up.
@@ -1186,16 +1192,18 @@ fn freeze(cx: &mut App, monitor: &PhysicalRegion) -> Option<Frozen> {
 }
 
 /// Visible RapidCap windows, hidden now rather than when the queued
-/// `ShowWindowAsync` runs, and gone from the composed desktop once DWM has
-/// drawn one frame without them. Listed through Win32, not `cx.windows()`:
-/// the window that triggered the capture is mid-update here, so updating it
-/// fails and the panel would stay in the grab.
+/// `ShowWindowAsync` runs. Listed through Win32, not `cx.windows()`: the
+/// window that triggered the capture is mid-update here, so updating it fails
+/// and the panel would stay in the grab.
+///
+/// No `DwmFlush` after the hide: the GDI screen grab already leaves out a
+/// window hidden this way (measured 2026-12-07: 6 of 6 full-monitor grabs
+/// without the panel, same as with the flush), and the flush cost 7-21 ms.
 #[cfg(windows)]
 pub(crate) fn hide_for_freeze(_cx: &mut App) -> Vec<isize> {
     use windows::{
         Win32::{
             Foundation::{HWND, LPARAM},
-            Graphics::Dwm::DwmFlush,
             System::Threading::GetCurrentThreadId,
             UI::WindowsAndMessaging::{
                 EnumThreadWindows, GetWindowDisplayAffinity, IsIconic, IsWindowVisible, SW_HIDE,
@@ -1226,6 +1234,7 @@ pub(crate) fn hide_for_freeze(_cx: &mut App) -> Vec<isize> {
             LPARAM(&raw mut hidden as isize),
         )
     };
+    let started = Instant::now();
     for &hwnd in &hidden {
         let hwnd = HWND(hwnd as *mut _);
         // A fading hide keeps the window in the composed desktop for a few
@@ -1234,9 +1243,12 @@ pub(crate) fn hide_for_freeze(_cx: &mut App) -> Vec<isize> {
         // SAFETY: the window belongs to this process, on its UI thread.
         let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
     }
-    if !hidden.is_empty() {
-        let _ = unsafe { DwmFlush() };
-    }
+    let hid = started.elapsed();
+    tracing::info!(
+        count = hidden.len(),
+        hide_ms = hid.as_secs_f64() * 1000.0,
+        "hid windows for the grab"
+    );
     hidden
 }
 
@@ -1282,37 +1294,51 @@ pub(crate) fn reminimize(hidden: &[isize]) {
     }
 }
 
+/// The overlay's texture, read by the capture crate as the frozen pixels.
+#[cfg(windows)]
+struct TextureBytes(Arc<RenderImage>);
+
+#[cfg(windows)]
+impl AsRef<[u8]> for TextureBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes(0).unwrap_or_default()
+    }
+}
+
 #[cfg(windows)]
 fn grab(monitor: &PhysicalRegion) -> Option<Frozen> {
-    {
-        let started = Instant::now();
-        let screen = match rapidcap_capture::freeze_screen(monitor) {
-            Ok(screen) => screen,
-            Err(error) => {
-                tracing::warn!(%error, "could not freeze the screen for the selection overlay");
-                return None;
-            }
-        };
-        let grabbed = started.elapsed();
-        // GPUI's `RenderImage` is BGRA already, so the bytes go in untouched.
-        let image = image::RgbaImage::from_raw(
-            screen.frame.width,
-            screen.frame.height,
-            screen.frame.bytes.clone(),
-        )?;
-        let image = Arc::new(RenderImage::new(vec![image::Frame::new(image)]));
-        tracing::info!(
-            grab_ms = grabbed.as_millis() as u64,
-            total_ms = started.elapsed().as_millis() as u64,
-            width = screen.frame.width,
-            height = screen.frame.height,
-            "froze the screen for the selection overlay"
-        );
-        Some(Frozen {
-            screen: Arc::new(screen),
-            image,
-        })
-    }
+    let started = Instant::now();
+    let frame = match rapidcap_capture::freeze_screen(monitor) {
+        Ok(frame) => frame,
+        Err(error) => {
+            tracing::warn!(%error, "could not freeze the screen for the selection overlay");
+            return None;
+        }
+    };
+    let grabbed = started.elapsed();
+    let (width, height, stride) = (frame.width, frame.height, frame.stride);
+    // GPUI's `RenderImage` is BGRA already, so the bytes go in untouched -
+    // moved, not copied: the texture and the frozen pixels are one buffer.
+    let image = image::RgbaImage::from_raw(width, height, frame.bytes)?;
+    let image = Arc::new(RenderImage::new(vec![image::Frame::new(image)]));
+    let screen = FrozenScreen::shared(
+        monitor.clone(),
+        width,
+        height,
+        stride,
+        Arc::new(TextureBytes(image.clone())),
+    );
+    tracing::info!(
+        grab_ms = grabbed.as_millis() as u64,
+        total_ms = started.elapsed().as_millis() as u64,
+        width,
+        height,
+        "froze the screen for the selection overlay"
+    );
+    Some(Frozen {
+        screen: Arc::new(screen),
+        image,
+    })
 }
 
 /// Close every selection overlay on screen.
@@ -1328,10 +1354,19 @@ pub fn open_region_overlay(
     cx: &mut App,
     controller: Entity<AppController>,
 ) -> anyhow::Result<WindowHandle<RegionOverlay>> {
+    let entered = Instant::now();
+    let since_hotkey_ms = crate::platform::take_hotkey_age_ms();
     let kind = match controller.read(cx).state() {
         CaptureState::Selecting(kind) => *kind,
         state => anyhow::bail!("selector opened from invalid state: {state:?}"),
     };
+    // Beside the grab rather than before it: `EnumWindows` works from any
+    // thread, and the grab takes longer than the listing on its own.
+    let listing = std::thread::spawn(|| {
+        let started = Instant::now();
+        let windows = window_rects::visible_windows();
+        (windows, started.elapsed())
+    });
     // A selection still open from an earlier hotkey would stay under this one.
     close_region_overlays(cx);
     // The window covers every display, not the one under the pointer: a scrim
@@ -1349,14 +1384,16 @@ pub fn open_region_overlay(
         .ok_or_else(|| anyhow::anyhow!("no display available"))?;
     let bounds: Bounds<Pixels> = display.bounds();
     let placement = monitor.clone();
-    let started = Instant::now();
-    let windows = window_rects::visible_windows();
+    let before_freeze = entered.elapsed();
+    let frozen = freeze(cx, &monitor);
+    let after_freeze = entered.elapsed();
+    let (windows, listed) = listing.join().unwrap_or_default();
     tracing::info!(
         count = windows.len(),
-        micros = started.elapsed().as_micros() as u64,
+        micros = listed.as_micros() as u64,
+        waited_micros = (entered.elapsed() - after_freeze).as_micros() as u64,
         "listed windows for the selection overlay"
     );
-    let frozen = freeze(cx, &monitor);
     let handle = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -1373,9 +1410,15 @@ pub fn open_region_overlay(
             ..Default::default()
         },
         |window, cx| {
-            cx.new(|cx| RegionOverlay::new(window, cx, controller, kind, monitor, frozen, windows))
+            cx.new(|cx| {
+                let mut overlay =
+                    RegionOverlay::new(window, cx, controller, kind, monitor, frozen, windows);
+                overlay.opened = Some(entered);
+                overlay
+            })
         },
     )?;
+    let after_open = entered.elapsed();
     // Measured: GPUI treats `window_bounds` as the outer frame, so a window
     // asked to cover a 2560x1440 monitor came out 2576x1448 with its client
     // origin at (0, -4) - the top two pixels of every highlight border were
@@ -1401,6 +1444,14 @@ pub fn open_region_overlay(
         // or not it is still on screen when one is taken.
         exclude_from_capture(hwnd);
     }
+    tracing::info!(
+        since_hotkey_ms,
+        before_freeze_ms = before_freeze.as_secs_f64() * 1000.0,
+        after_freeze_ms = after_freeze.as_secs_f64() * 1000.0,
+        after_open_window_ms = after_open.as_secs_f64() * 1000.0,
+        after_place_window_ms = entered.elapsed().as_secs_f64() * 1000.0,
+        "overlay open stages"
+    );
     Ok(handle)
 }
 

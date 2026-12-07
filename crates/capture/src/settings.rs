@@ -472,6 +472,23 @@ impl AppPaths {
 }
 
 pub(crate) fn write_atomic(temp: &Path, final_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_replace(temp, final_path, bytes, true)
+}
+
+/// [`write_atomic`] without the flush to disk: still never a half-written
+/// file under `final_path`, but a power cut right after can lose it. For
+/// screenshots, whose pixels are already on the clipboard - the flush cost
+/// 2-4 ms each and stalled for up to a second under disk load.
+pub(crate) fn write_quick(temp: &Path, final_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_replace(temp, final_path, bytes, false)
+}
+
+fn write_replace(
+    temp: &Path,
+    final_path: &Path,
+    bytes: &[u8],
+    durable: bool,
+) -> std::io::Result<()> {
     let parent = final_path.parent().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -480,11 +497,23 @@ pub(crate) fn write_atomic(temp: &Path, final_path: &Path, bytes: &[u8]) -> std:
     })?;
     fs::create_dir_all(parent)?;
     let result = (|| {
+        let started = std::time::Instant::now();
         let mut file = File::create(temp)?;
         file.write_all(bytes)?;
-        file.sync_all()?;
+        if durable {
+            file.sync_all()?;
+        }
         drop(file);
-        move_replace(temp, final_path)
+        let written = started.elapsed();
+        move_replace(temp, final_path, durable)?;
+        tracing::info!(
+            bytes = bytes.len(),
+            durable,
+            write_ms = written.as_secs_f64() * 1000.0,
+            rename_ms = (started.elapsed() - written).as_secs_f64() * 1000.0,
+            "file write timings"
+        );
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(temp);
@@ -493,7 +522,7 @@ pub(crate) fn write_atomic(temp: &Path, final_path: &Path, bytes: &[u8]) -> std:
 }
 
 #[cfg(windows)]
-fn move_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
+fn move_replace(source: &Path, destination: &Path, durable: bool) -> std::io::Result<()> {
     let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
     let destination: Vec<u16> = destination
         .as_os_str()
@@ -505,20 +534,24 @@ fn move_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
         MoveFileExW(
             PCWSTR(source.as_ptr()),
             PCWSTR(destination.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            if durable {
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+            } else {
+                MOVEFILE_REPLACE_EXISTING
+            },
         )
         .map_err(|error| std::io::Error::other(error.to_string()))
     }
 }
 
 #[cfg(target_os = "macos")]
-fn move_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
+fn move_replace(source: &Path, destination: &Path, durable: bool) -> std::io::Result<()> {
     // `rename` is atomic and replaces on APFS, but on its own it only orders the
     // metadata write - the new directory entry can still be lost to a power cut.
     // Syncing the parent afterwards is what buys back the durability that
     // MOVEFILE_WRITE_THROUGH gives the Windows path.
     fs::rename(source, destination)?;
-    match destination.parent() {
+    match destination.parent().filter(|_| durable) {
         Some(parent) => File::open(parent)?.sync_all(),
         None => Ok(()),
     }

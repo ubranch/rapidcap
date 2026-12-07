@@ -4726,6 +4726,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tiny-skia",
+ "tracing",
  "ttf-parser",
  "windows 0.61.3",
  "windows-capture",

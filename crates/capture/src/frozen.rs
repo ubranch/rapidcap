@@ -11,30 +11,69 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crate::{CaptureTarget, CapturedFrame, PhysicalRegion, RawFrame};
+use crate::{CaptureTarget, CapturedFrame, PhysicalRegion, PixelGrid, RawFrame};
 
 /// One grab of the virtual screen, BGRA with opaque alpha, tightly packed.
-#[derive(Debug)]
 pub struct FrozenScreen {
-    /// Where `frame` sits in virtual-screen coordinates.
+    /// Where the pixels sit in virtual-screen coordinates.
     pub bounds: PhysicalRegion,
-    pub frame: RawFrame,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    /// Shared, so the overlay's texture and this grab are one buffer.
+    pixels: Arc<dyn AsRef<[u8]> + Send + Sync>,
 }
 
 impl FrozenScreen {
+    pub fn new(bounds: PhysicalRegion, frame: RawFrame) -> Self {
+        Self::shared(
+            bounds,
+            frame.width,
+            frame.height,
+            frame.stride,
+            Arc::new(frame.bytes),
+        )
+    }
+
+    /// Pixels owned elsewhere - the desktop passes its GPUI image.
+    pub fn shared(
+        bounds: PhysicalRegion,
+        width: u32,
+        height: u32,
+        stride: u32,
+        pixels: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    ) -> Self {
+        Self {
+            bounds,
+            width,
+            height,
+            stride,
+            pixels,
+        }
+    }
+
+    pub fn grid(&self) -> PixelGrid<'_> {
+        PixelGrid {
+            bytes: (*self.pixels).as_ref(),
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+        }
+    }
+
     /// BGRA of the pixel at a virtual-screen point, `None` off the grab.
     pub fn pixel(&self, x: i32, y: i32) -> Option<[u8; 4]> {
         let local_x = x.checked_sub(self.bounds.x)?;
         let local_y = y.checked_sub(self.bounds.y)?;
         if local_x < 0
             || local_y < 0
-            || local_x as u32 >= self.frame.width
-            || local_y as u32 >= self.frame.height
+            || local_x as u32 >= self.width
+            || local_y as u32 >= self.height
         {
             return None;
         }
-        let start = local_y as usize * self.frame.stride as usize + local_x as usize * 4;
-        let bytes = self.frame.bytes.get(start..start + 4)?;
+        let start = local_y as usize * self.stride as usize + local_x as usize * 4;
+        let bytes = self.grid().bytes.get(start..start + 4)?;
         Some([bytes[0], bytes[1], bytes[2], bytes[3]])
     }
 
@@ -45,18 +84,23 @@ impl FrozenScreen {
         Some(format!("#{r:02X}{g:02X}{b:02X}"))
     }
 
-    /// The target cut out of this grab as RGBA, clipped to the grab.
-    pub fn crop(&self, target: &CaptureTarget) -> Option<CapturedFrame> {
+    /// The target clipped to the grab, in grab-local pixels.
+    pub fn local(&self, target: &CaptureTarget) -> Option<PhysicalRegion> {
         let region = match target {
             CaptureTarget::Region(region) | CaptureTarget::Window { region, .. } => region,
         };
         let visible = region.intersection(self.bounds.clone())?;
-        self.frame.crop_rgba(PhysicalRegion {
+        Some(PhysicalRegion {
             x: visible.x - self.bounds.x,
             y: visible.y - self.bounds.y,
             width: visible.width,
             height: visible.height,
         })
+    }
+
+    /// The target cut out of this grab as RGBA, clipped to the grab.
+    pub fn crop(&self, target: &CaptureTarget) -> Option<CapturedFrame> {
+        self.grid().crop_rgba(self.local(target)?)
     }
 }
 
@@ -82,14 +126,22 @@ pub fn release_frozen() {
     *pending() = None;
 }
 
-/// The held grab cut to `target`, once. `None` when nothing is held, the grab
-/// is stale, or the target lies outside it - the caller then captures live.
-pub fn take_frozen_crop(target: &CaptureTarget) -> Option<CapturedFrame> {
+/// The held grab and `target` clipped to it in grab-local pixels, once.
+/// `None` when nothing is held, the grab is stale, or the target lies outside
+/// it - the caller then captures live.
+pub fn take_frozen(target: &CaptureTarget) -> Option<(Arc<FrozenScreen>, PhysicalRegion)> {
     let (taken_at, screen) = pending().take()?;
     if taken_at.elapsed() > STALE_AFTER {
         return None;
     }
-    screen.crop(target)
+    let local = screen.local(target)?;
+    Some((screen, local))
+}
+
+/// [`take_frozen`], cut to RGBA.
+pub fn take_frozen_crop(target: &CaptureTarget) -> Option<CapturedFrame> {
+    let (screen, local) = take_frozen(target)?;
+    screen.grid().crop_rgba(local)
 }
 
 #[cfg(windows)]
@@ -105,14 +157,13 @@ mod gdi {
         ReleaseDC, SRCCOPY, SelectObject,
     };
 
-    use super::FrozenScreen;
     use crate::{CaptureError, PhysicalRegion, RawFrame, geometry::capture_error};
 
     /// Copy `bounds` of the desktop, in physical pixels.
     ///
     /// The process is per-monitor DPI aware, so the screen DC is not scaled and
     /// `bounds` - from `GetSystemMetrics(SM_*VIRTUALSCREEN)` - maps 1:1.
-    pub fn freeze_screen(bounds: &PhysicalRegion) -> Result<FrozenScreen, CaptureError> {
+    pub fn freeze_screen(bounds: &PhysicalRegion) -> Result<RawFrame, CaptureError> {
         let width = bounds.width as i32;
         let height = bounds.height as i32;
         if width <= 0 || height <= 0 {
@@ -173,26 +224,30 @@ mod gdi {
             let len = width as usize * height as usize * 4;
             let mut bytes = Vec::new();
             if copied.is_ok() {
-                bytes = std::slice::from_raw_parts(bits as *const u8, len).to_vec();
+                // One pass out of the DIB. GDI leaves the alpha byte at zero;
+                // the overlay draws this as an image, and a saved PNG would
+                // come out transparent.
+                let source = std::slice::from_raw_parts(bits as *const u8, len);
+                bytes = vec![0; len];
+                for (out, pixel) in bytes
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(source.as_chunks::<4>().0)
+                {
+                    *out = [pixel[0], pixel[1], pixel[2], 255];
+                }
             }
             SelectObject(memory, previous);
             let _ = DeleteObject(HGDIOBJ(bitmap.0));
             let _ = DeleteDC(memory);
             ReleaseDC(None, screen);
             copied.map_err(capture_error)?;
-            // GDI leaves the alpha byte at zero; the overlay draws this as an
-            // image, and a saved PNG would come out transparent.
-            for pixel in bytes.as_chunks_mut::<4>().0 {
-                pixel[3] = 255;
-            }
-            Ok(FrozenScreen {
-                bounds: bounds.clone(),
-                frame: RawFrame {
-                    bytes,
-                    width: width as u32,
-                    height: height as u32,
-                    stride: width as u32 * 4,
-                },
+            Ok(RawFrame {
+                bytes,
+                width: width as u32,
+                height: height as u32,
+                stride: width as u32 * 4,
             })
         }
     }
@@ -204,20 +259,20 @@ mod tests {
 
     fn screen() -> FrozenScreen {
         // 2 x 2 at (-2, 10); BGRA, pixel n has blue = n.
-        FrozenScreen {
-            bounds: PhysicalRegion {
+        FrozenScreen::new(
+            PhysicalRegion {
                 x: -2,
                 y: 10,
                 width: 2,
                 height: 2,
             },
-            frame: RawFrame {
+            RawFrame {
                 bytes: vec![0, 0, 9, 255, 1, 0, 9, 255, 2, 0, 9, 255, 3, 0, 9, 255],
                 width: 2,
                 height: 2,
                 stride: 8,
             },
-        }
+        )
     }
 
     #[test]
@@ -286,8 +341,8 @@ mod tests {
             height: 1080,
         };
         let started = Instant::now();
-        let screen = freeze_screen(&bounds).unwrap();
+        let frame = freeze_screen(&bounds).unwrap();
         eprintln!("freeze took {:?}", started.elapsed());
-        assert_eq!(screen.frame.bytes.len(), 1920 * 1080 * 4);
+        assert_eq!(frame.bytes.len(), 1920 * 1080 * 4);
     }
 }

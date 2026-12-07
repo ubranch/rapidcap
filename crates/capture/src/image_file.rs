@@ -11,7 +11,7 @@ use image::{
     },
 };
 
-use crate::settings::write_atomic;
+use crate::settings::write_quick;
 
 pub fn save_screenshot(
     rgba: &[u8],
@@ -26,6 +26,7 @@ pub fn save_screenshot(
         return Err(ImageFileError::InvalidPixels);
     }
 
+    let started = std::time::Instant::now();
     let mut encoded = Vec::new();
     // zlib level 1 with the Sub filter. Encode only, 2560x1440 synthetic
     // desktop, release (`screenshot_pipeline_timings`): 6 ms / 407 KB, against
@@ -52,7 +53,14 @@ pub fn save_screenshot(
         with_suffix(base_path, "png")
     };
 
-    write_atomic(&with_suffix(base_path, "part"), &final_path, &encoded)
+    tracing::info!(
+        width,
+        height,
+        bytes = encoded.len(),
+        encode_ms = started.elapsed().as_secs_f64() * 1000.0,
+        "screenshot encode timings"
+    );
+    write_quick(&with_suffix(base_path, "part"), &final_path, &encoded)
         .map_err(ImageFileError::io)?;
     Ok(final_path)
 }

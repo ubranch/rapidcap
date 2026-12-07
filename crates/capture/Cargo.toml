@@ -12,6 +12,8 @@ image.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Stage timings in the app log; already in the lock through the desktop.
+tracing.workspace = true
 # Annotation flattening for the screenshot editor; both already in the lock
 # through GPUI's SVG stack.
 tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"] }
