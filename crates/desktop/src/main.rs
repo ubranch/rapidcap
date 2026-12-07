@@ -331,7 +331,7 @@ fn main() -> anyhow::Result<()> {
                                 let (CaptureTarget::Region(region)
                                 | CaptureTarget::Window { region, .. }) = &target;
                                 let hidden = overlay::hide_for_freeze(cx);
-                                let grabbed = rapidcap_capture::freeze_screen(region);
+                                let grabbed = rapidcap_capture::freeze_screen(region, !hidden.is_empty());
                                 overlay::reminimize(&hidden);
                                 match grabbed {
                                     Ok(frame) => rapidcap_capture::hold_frozen(Arc::new(
@@ -659,7 +659,7 @@ fn main() -> anyhow::Result<()> {
                                 let (CaptureTarget::Region(region)
                                 | CaptureTarget::Window { region, .. }) = &target;
                                 let hidden = overlay::hide_for_freeze(cx);
-                                let grabbed = rapidcap_capture::freeze_screen(region);
+                                let grabbed = rapidcap_capture::freeze_screen(region, !hidden.is_empty());
                                 overlay::reminimize(&hidden);
                                 match grabbed {
                                     Ok(frame) => rapidcap_capture::hold_frozen(Arc::new(
@@ -1102,7 +1102,7 @@ fn sweep_parts(temp_dir: &std::path::Path) {
 fn warm_grab() {
     std::thread::sleep(Duration::from_secs(2));
     let started = Instant::now();
-    let grabbed = rapidcap_capture::freeze_screen(&platform::virtual_screen()).is_ok();
+    let grabbed = rapidcap_capture::freeze_screen(&platform::virtual_screen(), false).is_ok();
     let grab_ms = started.elapsed().as_millis() as u64;
     let windows = platform::window_rects::visible_windows().len();
     tracing::info!(

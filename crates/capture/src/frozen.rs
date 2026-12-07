@@ -144,8 +144,46 @@ pub fn take_frozen_crop(target: &CaptureTarget) -> Option<CapturedFrame> {
     screen.grid().crop_rgba(local)
 }
 
+/// Which path the last [`freeze_screen`] on this thread took: `dxgi` or `gdi`.
 #[cfg(windows)]
-pub use gdi::freeze_screen;
+pub fn last_grab_path() -> &'static str {
+    LAST_PATH.with(|p| p.get())
+}
+
+#[cfg(windows)]
+thread_local! {
+    static LAST_PATH: std::cell::Cell<&'static str> = const { std::cell::Cell::new("gdi") };
+}
+
+/// Copy `bounds` of the desktop, in physical pixels: Desktop Duplication
+/// first, GDI `BitBlt` on any failure. `RAPIDCAP_GRAB=gdi` forces GDI.
+///
+/// `hid_windows`: RapidCap hid windows just before; the grab must not
+/// predate that (see `dxgi_grab`).
+#[cfg(windows)]
+pub fn freeze_screen(
+    bounds: &PhysicalRegion,
+    hid_windows: bool,
+) -> Result<crate::RawFrame, crate::CaptureError> {
+    static LOGGED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    if std::env::var("RAPIDCAP_GRAB").as_deref() != Ok("gdi") {
+        match crate::dxgi_grab::grab(bounds, hid_windows) {
+            Ok(frame) => {
+                LAST_PATH.with(|p| p.set("dxgi"));
+                return Ok(frame);
+            }
+            Err(reason) => {
+                let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+                if !logged.contains(&reason) {
+                    logged.push(reason);
+                    tracing::info!(reason, "dxgi grab fell back to gdi");
+                }
+            }
+        }
+    }
+    LAST_PATH.with(|p| p.set("gdi"));
+    gdi::freeze_screen(bounds)
+}
 
 #[cfg(windows)]
 mod gdi {
@@ -341,7 +379,7 @@ mod tests {
             height: 1080,
         };
         let started = Instant::now();
-        let frame = freeze_screen(&bounds).unwrap();
+        let frame = freeze_screen(&bounds, false).unwrap();
         eprintln!("freeze took {:?}", started.elapsed());
         assert_eq!(frame.bytes.len(), 1920 * 1080 * 4);
     }

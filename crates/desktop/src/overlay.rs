@@ -1180,7 +1180,7 @@ fn freeze(cx: &mut App, monitor: &PhysicalRegion) -> Option<Frozen> {
     {
         // The panel's minimize is still queued, so it would be in the grab.
         let hidden = hide_for_freeze(cx);
-        let screen = grab(monitor);
+        let screen = grab(monitor, !hidden.is_empty());
         reminimize(&hidden);
         screen
     }
@@ -1306,9 +1306,9 @@ impl AsRef<[u8]> for TextureBytes {
 }
 
 #[cfg(windows)]
-fn grab(monitor: &PhysicalRegion) -> Option<Frozen> {
+fn grab(monitor: &PhysicalRegion, hid_windows: bool) -> Option<Frozen> {
     let started = Instant::now();
-    let frame = match rapidcap_capture::freeze_screen(monitor) {
+    let frame = match rapidcap_capture::freeze_screen(monitor, hid_windows) {
         Ok(frame) => frame,
         Err(error) => {
             tracing::warn!(%error, "could not freeze the screen for the selection overlay");
@@ -1330,6 +1330,7 @@ fn grab(monitor: &PhysicalRegion) -> Option<Frozen> {
     );
     tracing::info!(
         grab_ms = grabbed.as_millis() as u64,
+        grab_path = rapidcap_capture::last_grab_path(),
         total_ms = started.elapsed().as_millis() as u64,
         width,
         height,

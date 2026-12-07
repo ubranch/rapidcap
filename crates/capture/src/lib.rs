@@ -1,5 +1,7 @@
 mod annotate;
 mod clipboard;
+#[cfg(windows)]
+mod dxgi_grab;
 mod extract;
 mod frozen;
 mod geometry;
@@ -37,9 +39,9 @@ pub use clipboard::{
 #[cfg(windows)]
 pub use clipboard::{clipboard_sequence, write_clipboard_text_if};
 pub use extract::{decode_qr, is_url, join_lines, recognize_text};
-#[cfg(windows)]
-pub use frozen::freeze_screen;
 pub use frozen::{FrozenScreen, hold_frozen, release_frozen, take_frozen, take_frozen_crop};
+#[cfg(windows)]
+pub use frozen::{freeze_screen, last_grab_path};
 pub use geometry::{CaptureError, CaptureTarget, CapturedFrame, PhysicalRegion, RawFrame};
 pub use image_file::{ImageFileError, save_screenshot};
 pub use measure::{
