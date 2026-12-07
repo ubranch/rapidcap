@@ -22,8 +22,8 @@
 set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# .cargo/config.toml points at D: for the Windows PC; on a Mac the build stays
-# in the repo's own (git-ignored) target folder unless the caller says otherwise.
+# The build stays in the repo's own (git-ignored) target folder unless the
+# caller says otherwise.
 # CI passes a relative `target`; the linker runs elsewhere, so make it absolute.
 target="${CARGO_TARGET_DIR:-$repo/target}"
 case "$target" in /*) ;; *) target="$repo/$target" ;; esac

@@ -1,9 +1,9 @@
 # RapidCap - agent rules
 
 ## Where files go
-- Cargo builds on the Windows PC go to `D:\rapidcap-work\target` (set in `.cargo/config.toml`; `scripts/verify.ps1` and `scripts/package.ps1` read it). On the Mac and in CI the target stays in the repo's git-ignored `target/`.
-- Create nothing outside the repo and `D:\rapidcap-work\`. No `D:\build\`, `C:\work\`, `~/work` or files in `%TEMP%` left behind.
-- Release worktrees go under `D:\rapidcap-work\` and are removed with `git worktree remove` right after the release.
+- Cargo builds go to the repo's own git-ignored `target/` on every machine (Cargo's default; `scripts/verify.ps1` and `scripts/package.ps1` use it). No `.cargo/config.toml` target override.
+- Create nothing outside the repo. No `D:\build\`, `D:\<anything>-work\`, `C:\work\`, `~/work`, drive-root folders or files in `%TEMP%` left behind.
+- Release worktrees go under `target/` (git-ignored) and are removed with `git worktree remove` right after the release.
 - Owner-only notes and reports go in `owner-pages/` (excluded in `.git/info/exclude`).
 - When a task ends: delete your scratch scripts, test captures, scheduled tasks and `target/debug`; keep only the latest release build.
 

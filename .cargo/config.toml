@@ -1,4 +1,0 @@
-[build]
-# Builds live on D: (C: is the small system drive). CI and macOS override this
-# with CARGO_TARGET_DIR (scripts/package-macos.sh uses the repo's target/).
-target-dir = "D:/rapidcap-work/target"

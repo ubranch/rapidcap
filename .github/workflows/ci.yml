@@ -6,9 +6,7 @@ on:
   pull_request:
 
 env:
-  # `.cargo/config.toml` points target-dir at D: on the dev PC, which does not
-  # exist on a runner. The env var wins over the config file, so this keeps CI
-  # builds inside the workspace.
+  # Builds stay in the workspace's git-ignored target/, as on the dev machines.
   CARGO_TARGET_DIR: target
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
