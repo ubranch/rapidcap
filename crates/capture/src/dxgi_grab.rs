@@ -253,14 +253,19 @@ fn stitch(
 /// then only a frame presented after `qpc` counts, waited for until
 /// `deadline`. With `None` a timeout means nothing changed since the last
 /// acquired frame, so `output.last` already is the screen.
+///
+/// Duplication keeps only the newest image, so one acquired frame is the
+/// screen: return on it. The old "drain until empty" loop never ended on a
+/// high refresh monitor (359 Hz queues a frame per acquire) and held the UI
+/// thread with the panel hidden. Every path also ends by one deadline.
 fn refresh(output: &mut Output, after: Option<(i64, Instant)>) -> Result<(), Fail> {
-    let mut fresh = false;
+    let deadline = after.map_or_else(|| Instant::now() + FRESH_WAIT, |(_, deadline)| deadline);
+    let hid_windows = after.is_some();
     loop {
-        let wait = match after {
-            Some((_, deadline)) if !fresh => deadline.saturating_duration_since(Instant::now()),
-            // Drain what is queued, or wait for the very first frame.
-            _ if output.has_last || fresh => Duration::ZERO,
-            _ => FRESH_WAIT,
+        let wait = if !hid_windows && output.has_last {
+            Duration::ZERO
+        } else {
+            deadline.saturating_duration_since(Instant::now())
         };
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
@@ -272,13 +277,7 @@ fn refresh(output: &mut Output, after: Option<(i64, Instant)>) -> Result<(), Fai
         } {
             Ok(()) => {}
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                return if use_last(after.is_some(), fresh, output.has_last) {
-                    Ok(())
-                } else if after.is_some() {
-                    Err(Fail::Keep("no frame newer than the hide"))
-                } else {
-                    Err(Fail::Keep("no frame yet"))
-                };
+                return no_new_frame(hid_windows, output.has_last);
             }
             Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => return Err(Fail::Drop("access lost")),
             Err(_) => return Err(Fail::Drop("AcquireNextFrame failed")),
@@ -293,16 +292,27 @@ fn refresh(output: &mut Output, after: Option<(i64, Instant)>) -> Result<(), Fai
         copied?;
         if info.LastPresentTime != 0 {
             output.has_last = true;
-            if after.is_some_and(|(qpc, _)| info.LastPresentTime > qpc) {
-                fresh = true;
+            if after.is_none_or(|(qpc, _)| info.LastPresentTime > qpc) {
+                return Ok(());
             }
+        }
+        // Only pointer moves or frames older than the hide so far.
+        if Instant::now() >= deadline {
+            return no_new_frame(hid_windows, output.has_last);
         }
     }
 }
 
-/// After the acquire timed out: is `last` the screen to hand out?
-fn use_last(hid_windows: bool, fresh: bool, has_last: bool) -> bool {
-    if hid_windows { fresh } else { has_last }
+/// No usable new frame arrived: hand out the cached copy, or fall back.
+/// With windows hidden the cache may still show them, so it never counts.
+fn no_new_frame(hid_windows: bool, has_last: bool) -> Result<(), Fail> {
+    if hid_windows {
+        Err(Fail::Keep("no frame newer than the hide"))
+    } else if has_last {
+        Ok(())
+    } else {
+        Err(Fail::Keep("no frame yet"))
+    }
 }
 
 /// Copy the acquired frame into `output.last`, BGRA with opaque alpha.
@@ -415,11 +425,10 @@ mod tests {
     #[test]
     fn cached_frame_is_used_only_when_it_cannot_show_hidden_windows() {
         // Nothing hidden: the cached frame is the screen.
-        assert!(use_last(false, false, true));
-        assert!(!use_last(false, false, false));
-        // Windows hidden: only a frame newer than the hide.
-        assert!(!use_last(true, false, true));
-        assert!(use_last(true, true, true));
+        assert!(no_new_frame(false, true).is_ok());
+        assert!(no_new_frame(false, false).is_err());
+        // Windows hidden: the cache may show them, so fall back.
+        assert!(no_new_frame(true, true).is_err());
     }
 
     #[test]
