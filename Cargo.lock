@@ -4710,7 +4710,7 @@ checksum = "a611d15b50743feb4c76b7d03edcb0e64f399c26961e4efe6975bc398be6aa3d"
 
 [[package]]
 name = "rapidcap-capture"
-version = "0.2.20"
+version = "0.2.21"
 dependencies = [
  "chrono",
  "core-graphics 0.24.0",
@@ -4734,7 +4734,7 @@ dependencies = [
 
 [[package]]
 name = "rapidcap-desktop"
-version = "0.2.20"
+version = "0.2.21"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -4764,7 +4764,7 @@ dependencies = [
 
 [[package]]
 name = "rapidcap-ffi"
-version = "0.2.20"
+version = "0.2.21"
 dependencies = [
  "image",
  "rapidcap-capture",
