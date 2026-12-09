@@ -66,6 +66,24 @@ pub use windows::{
     virtual_screen, window_drag_grab, window_under_cursor, work_area,
 };
 
+/// Run a window call once the current GPUI update has returned.
+///
+/// `ShowWindow`, `SetWindowPos` and style changes send messages straight to
+/// the window procedure, and GPUI's procedure borrows the app to handle them.
+/// From inside an update - every action, subscription and `cx.update` - that
+/// borrow fails ("RefCell already borrowed") and GPUI drops the message. A
+/// foreground task runs after the update, in the order the calls were queued.
+/// macOS runs `f` straight away, as before.
+pub fn outside_update(cx: &gpui::App, f: impl FnOnce() + 'static) {
+    #[cfg(windows)]
+    cx.foreground_executor().spawn(async move { f() }).detach();
+    #[cfg(not(windows))]
+    {
+        let _ = cx;
+        f();
+    }
+}
+
 /// The window under the pointer. macOS has no pointer-window lookup yet.
 #[cfg(target_os = "macos")]
 pub fn window_under_cursor() -> anyhow::Result<CaptureTarget> {

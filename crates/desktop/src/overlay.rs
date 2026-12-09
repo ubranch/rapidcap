@@ -5,7 +5,7 @@ use gpui::{
     Animation, AnimationExt, App, AppContext as _, Bounds, ClipboardItem, Context, CursorStyle,
     Entity, FocusHandle, KeyBinding, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ObjectFit, Pixels, Point, Render, RenderImage, Role, StyledImage as _,
-    Subscription, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
+    Subscription, Task, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
     WindowOptions, actions, div, img, point, prelude::*, px, size,
 };
 use rapidcap_capture::{
@@ -20,8 +20,8 @@ use crate::{
     icons::Icon,
     motion,
     platform::{
-        exclude_from_capture, monitor_containing, monitor_under_cursor, place_window,
-        remembered_region, virtual_screen,
+        exclude_from_capture, monitor_containing, monitor_under_cursor, outside_update,
+        place_window, remembered_region, virtual_screen,
         window_rects::{self, WindowRect},
     },
     theme,
@@ -1174,33 +1174,34 @@ pub fn overlay_key_bindings() -> Vec<KeyBinding> {
 }
 
 /// Grab the desktop before the overlay covers it. `None` - and a live overlay
-/// over a live screen, as before - when the grab fails.
-fn freeze(cx: &mut App, monitor: &PhysicalRegion) -> Option<Frozen> {
+/// over a live screen, as before - when the grab fails. Call outside a GPUI
+/// update: the hide and the re-show reach GPUI's window procedures.
+fn freeze(monitor: &PhysicalRegion) -> Option<Frozen> {
     #[cfg(windows)]
     {
         // The panel's minimize is still queued, so it would be in the grab.
-        let hidden = hide_for_freeze(cx);
+        let hidden = hide_for_freeze();
         let screen = grab(monitor, !hidden.is_empty());
         reminimize(&hidden);
         screen
     }
     #[cfg(not(windows))]
     {
-        let _ = (cx, monitor, Instant::now());
+        let _ = (monitor, Instant::now());
         None
     }
 }
 
 /// Visible RapidCap windows, hidden now rather than when the queued
-/// `ShowWindowAsync` runs. Listed through Win32, not `cx.windows()`: the
-/// window that triggered the capture is mid-update here, so updating it fails
-/// and the panel would stay in the grab.
+/// `ShowWindowAsync` runs. Call from a foreground task, outside any GPUI
+/// update: inside one, the messages `ShowWindow` sends to GPUI's window
+/// procedure fail on the app borrow and the panel stays in the grab.
 ///
 /// No `DwmFlush` after the hide: the GDI screen grab already leaves out a
 /// window hidden this way (measured 2026-12-07: 6 of 6 full-monitor grabs
 /// without the panel, same as with the flush), and the flush cost 7-21 ms.
 #[cfg(windows)]
-pub(crate) fn hide_for_freeze(_cx: &mut App) -> Vec<isize> {
+pub(crate) fn hide_for_freeze() -> Vec<isize> {
     use windows::{
         Win32::{
             Foundation::{HWND, LPARAM},
@@ -1351,109 +1352,142 @@ pub(crate) fn close_region_overlays(cx: &mut App) {
     }
 }
 
+/// Open the selection overlay over a frozen screen. The grab and the window
+/// calls run in a foreground task, outside the update that called this: the
+/// hide, re-show and placement all send messages GPUI's window procedures
+/// handle, which fails while the app is borrowed. The task ends once the
+/// overlay is on screen, or with the reason it is not.
 pub fn open_region_overlay(
     cx: &mut App,
     controller: Entity<AppController>,
-) -> anyhow::Result<WindowHandle<RegionOverlay>> {
+) -> Task<anyhow::Result<()>> {
     let entered = Instant::now();
     let since_hotkey_ms = crate::platform::take_hotkey_age_ms();
-    let kind = match controller.read(cx).state() {
-        CaptureState::Selecting(kind) => *kind,
-        state => anyhow::bail!("selector opened from invalid state: {state:?}"),
+    let prepared = (|| -> anyhow::Result<_> {
+        let kind = match controller.read(cx).state() {
+            CaptureState::Selecting(kind) => *kind,
+            state => anyhow::bail!("selector opened from invalid state: {state:?}"),
+        };
+        // Beside the grab rather than before it: `EnumWindows` works from any
+        // thread, and the grab takes longer than the listing on its own.
+        let listing = std::thread::spawn(|| {
+            let started = Instant::now();
+            let windows = window_rects::visible_windows();
+            (windows, started.elapsed())
+        });
+        // A selection still open from an earlier hotkey would stay under this one.
+        close_region_overlays(cx);
+        // The window covers every display, not the one under the pointer: a scrim
+        // over one monitor leaves the others bright and live, so a modal selection
+        // reads as a half-applied effect and a drag that crosses a seam runs off the
+        // edge of the only surface taking mouse events.
+        let monitor = virtual_screen();
+        // The cursor's display still decides which one GPUI creates the window on,
+        // which is what sets its initial DPI - starting on the display the user is
+        // looking at beats starting on the primary one and being corrected.
+        let (display_id, _) = monitor_under_cursor()?;
+        let display = cx
+            .find_display(display_id)
+            .or_else(|| cx.primary_display())
+            .ok_or_else(|| anyhow::anyhow!("no display available"))?;
+        Ok((kind, listing, monitor, display))
+    })();
+    let (kind, listing, monitor, display) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return Task::ready(Err(error)),
     };
-    // Beside the grab rather than before it: `EnumWindows` works from any
-    // thread, and the grab takes longer than the listing on its own.
-    let listing = std::thread::spawn(|| {
-        let started = Instant::now();
-        let windows = window_rects::visible_windows();
-        (windows, started.elapsed())
-    });
-    // A selection still open from an earlier hotkey would stay under this one.
-    close_region_overlays(cx);
-    // The window covers every display, not the one under the pointer: a scrim
-    // over one monitor leaves the others bright and live, so a modal selection
-    // reads as a half-applied effect and a drag that crosses a seam runs off the
-    // edge of the only surface taking mouse events.
-    let monitor = virtual_screen();
-    // The cursor's display still decides which one GPUI creates the window on,
-    // which is what sets its initial DPI - starting on the display the user is
-    // looking at beats starting on the primary one and being corrected.
-    let (display_id, _) = monitor_under_cursor()?;
-    let display = cx
-        .find_display(display_id)
-        .or_else(|| cx.primary_display())
-        .ok_or_else(|| anyhow::anyhow!("no display available"))?;
     let bounds: Bounds<Pixels> = display.bounds();
     let placement = monitor.clone();
-    let before_freeze = entered.elapsed();
-    let frozen = freeze(cx, &monitor);
-    let after_freeze = entered.elapsed();
-    let (windows, listed) = listing.join().unwrap_or_default();
-    tracing::info!(
-        count = windows.len(),
-        micros = listed.as_micros() as u64,
-        waited_micros = (entered.elapsed() - after_freeze).as_micros() as u64,
-        "listed windows for the selection overlay"
-    );
-    let handle = cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: None,
-            focus: true,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            display_id: Some(display.id()),
-            window_background: WindowBackgroundAppearance::Transparent,
-            app_id: Some("com.inspire.rapidcap.selection".into()),
-            ..Default::default()
-        },
-        |window, cx| {
-            cx.new(|cx| {
-                let mut overlay =
-                    RegionOverlay::new(window, cx, controller, kind, monitor, frozen, windows);
-                overlay.opened = Some(entered);
-                overlay
-            })
-        },
-    )?;
-    let after_open = entered.elapsed();
-    // Measured: GPUI treats `window_bounds` as the outer frame, so a window
-    // asked to cover a 2560x1440 monitor came out 2576x1448 with its client
-    // origin at (0, -4) - the top two pixels of every highlight border were
-    // drawn above the screen and clipped. `place_window` strips the frame, which
-    // makes client and window rects identical, then positions it in the device
-    // pixels the monitor is actually measured in. It is also the only way to
-    // reach the virtual screen at all: `window_bounds` is logical and per
-    // display, and no logical rectangle describes a desktop whose displays run
-    // at different scales.
-    if let Some(hwnd) = handle.update(cx, |_view, window, _cx| panel_hwnd(window))? {
-        place_window(
-            hwnd,
-            placement.x,
-            placement.y,
-            placement.width as i32,
-            placement.height as i32,
+    cx.spawn(async move |cx| {
+        let before_freeze = entered.elapsed();
+        let frozen = freeze(&monitor);
+        let after_freeze = entered.elapsed();
+        let (windows, listed) = listing.join().unwrap_or_default();
+        tracing::info!(
+            count = windows.len(),
+            micros = listed.as_micros() as u64,
+            waited_micros = (entered.elapsed() - after_freeze).as_micros() as u64,
+            "listed windows for the selection overlay"
         );
-        // The screenshot is taken 40ms after this window asks to close, which is
-        // a bet on how long the compositor takes to stop drawing it. macOS lost
-        // that bet: the saved PNG came back with the selection rectangle and the
-        // size badge painted into it. Excluding the window settles it instead of
-        // lengthening the wait - the overlay is never part of a capture, whether
-        // or not it is still on screen when one is taken.
-        exclude_from_capture(hwnd);
-    }
-    tracing::info!(
-        since_hotkey_ms,
-        before_freeze_ms = before_freeze.as_secs_f64() * 1000.0,
-        after_freeze_ms = after_freeze.as_secs_f64() * 1000.0,
-        after_open_window_ms = after_open.as_secs_f64() * 1000.0,
-        after_place_window_ms = entered.elapsed().as_secs_f64() * 1000.0,
-        "overlay open stages"
-    );
-    Ok(handle)
+        // The grab ran outside the update, so a second hotkey, Esc or a
+        // cancel may have come in meanwhile: open nothing if the selection
+        // is over, and never stack this overlay on one a later hotkey opened.
+        let still_selecting = cx.update(|cx| {
+            let open = matches!(
+                controller.read(cx).state(),
+                CaptureState::Selecting(now) if *now == kind
+            );
+            if open {
+                close_region_overlays(cx);
+            }
+            open
+        });
+        if !still_selecting {
+            return Ok(());
+        }
+        let handle = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    focus: true,
+                    show: true,
+                    kind: WindowKind::PopUp,
+                    is_movable: false,
+                    is_resizable: false,
+                    is_minimizable: false,
+                    display_id: Some(display.id()),
+                    window_background: WindowBackgroundAppearance::Transparent,
+                    app_id: Some("com.inspire.rapidcap.selection".into()),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    cx.new(|cx| {
+                        let mut overlay = RegionOverlay::new(
+                            window, cx, controller, kind, monitor, frozen, windows,
+                        );
+                        overlay.opened = Some(entered);
+                        overlay
+                    })
+                },
+            )
+        })?;
+        let after_open = entered.elapsed();
+        // Measured: GPUI treats `window_bounds` as the outer frame, so a window
+        // asked to cover a 2560x1440 monitor came out 2576x1448 with its client
+        // origin at (0, -4) - the top two pixels of every highlight border were
+        // drawn above the screen and clipped. `place_window` strips the frame, which
+        // makes client and window rects identical, then positions it in the device
+        // pixels the monitor is actually measured in. It is also the only way to
+        // reach the virtual screen at all: `window_bounds` is logical and per
+        // display, and no logical rectangle describes a desktop whose displays run
+        // at different scales.
+        if let Some(hwnd) = handle.update(cx, |_view, window, _cx| panel_hwnd(window))? {
+            place_window(
+                hwnd,
+                placement.x,
+                placement.y,
+                placement.width as i32,
+                placement.height as i32,
+            );
+            // The screenshot is taken 40ms after this window asks to close, which is
+            // a bet on how long the compositor takes to stop drawing it. macOS lost
+            // that bet: the saved PNG came back with the selection rectangle and the
+            // size badge painted into it. Excluding the window settles it instead of
+            // lengthening the wait - the overlay is never part of a capture, whether
+            // or not it is still on screen when one is taken.
+            exclude_from_capture(hwnd);
+        }
+        tracing::info!(
+            since_hotkey_ms,
+            before_freeze_ms = before_freeze.as_secs_f64() * 1000.0,
+            after_freeze_ms = after_freeze.as_secs_f64() * 1000.0,
+            after_open_window_ms = after_open.as_secs_f64() * 1000.0,
+            after_place_window_ms = entered.elapsed().as_secs_f64() * 1000.0,
+            "overlay open stages"
+        );
+        Ok(())
+    })
 }
 
 pub struct RecordingHud {
@@ -2009,13 +2043,9 @@ pub fn open_recording_hud(
         // Rounded, not truncated. A pill centred at 707.5 truncates to 707 and
         // sits a pixel left of the region it belongs to, which is visible next
         // to a selection rectangle drawn on the exact boundary.
-        place_window(
-            hwnd,
-            x.round() as i32,
-            y.round() as i32,
-            width.round() as i32,
-            height.round() as i32,
-        );
+        let (x, y) = (x.round() as i32, y.round() as i32);
+        let (width, height) = (width.round() as i32, height.round() as i32);
+        outside_update(cx, move || place_window(hwnd, x, y, width, height));
         // The bar is up for the whole take, over the region being recorded, so
         // without this it is in the file.
         exclude_from_capture(hwnd);
@@ -2170,13 +2200,8 @@ fn open_countdown_badge(
         },
     )?;
     if let Some(hwnd) = handle.update(cx, |_view, window, _cx| panel_hwnd(window))? {
-        place_window(
-            hwnd,
-            x.round() as i32,
-            y.round() as i32,
-            side.round() as i32,
-            side.round() as i32,
-        );
+        let (x, y, side) = (x.round() as i32, y.round() as i32, side.round() as i32);
+        outside_update(cx, move || place_window(hwnd, x, y, side, side));
         // Over the region being recorded, so it must stay out of the file.
         exclude_from_capture(hwnd);
     }

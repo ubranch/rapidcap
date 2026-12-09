@@ -21,8 +21,8 @@ use crate::icons::Icon;
 use crate::menu;
 use crate::motion;
 use crate::platform::{
-    drag_main_window, hide_main_window, lock_window_size, open_path, place_main_window,
-    remember_main_window, resize_main_window, shortcut_label, window_drag_grab,
+    drag_main_window, hide_main_window, lock_window_size, open_path, outside_update,
+    place_main_window, remember_main_window, resize_main_window, shortcut_label, window_drag_grab,
 };
 use crate::settings_view::SettingsView;
 use crate::theme;
@@ -704,12 +704,12 @@ impl MainWindow {
             }
         });
         if to_tray {
-            hide_main_window();
+            outside_update(cx, hide_main_window);
         }
     }
 
-    fn minimize(&mut self, _: &MinimizeAction, _: &mut Window, _: &mut Context<Self>) {
-        hide_main_window();
+    fn minimize(&mut self, _: &MinimizeAction, _: &mut Window, cx: &mut Context<Self>) {
+        outside_update(cx, hide_main_window);
     }
 
     fn close(&mut self, _: &CloseAction, _: &mut Window, cx: &mut Context<Self>) {
@@ -1283,13 +1283,20 @@ impl MainWindow {
                     if phase != DispatchPhase::Bubble {
                         return;
                     }
-                    let _ = moved.update(cx, |this, _| match this.drag_grab {
+                    let grab = moved.update(cx, |this, _| match this.drag_grab {
                         // A move with the button already up means the release
                         // happened somewhere we never heard about.
-                        Some(_) if !event.dragging() => this.drag_grab = None,
-                        Some(grab) => drag_main_window(grab),
-                        None => {}
+                        Some(_) if !event.dragging() => {
+                            this.drag_grab = None;
+                            None
+                        }
+                        grab => grab,
                     });
+                    // After this event's update: the move sends
+                    // `WM_WINDOWPOSCHANGED` to GPUI, which needs the app.
+                    if let Ok(Some(grab)) = grab {
+                        outside_update(cx, move || drag_main_window(grab));
+                    }
                 });
                 window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
                     if phase == DispatchPhase::Bubble {
@@ -1446,7 +1453,7 @@ impl MainWindow {
                         Icon::Minimize,
                         false,
                     )
-                    .on_click(|_, _, _| hide_main_window()),
+                    .on_click(|_, _, cx| outside_update(cx, hide_main_window)),
                 )
                 .child(
                     window_button(
@@ -2095,7 +2102,7 @@ fn bar_button(
 /// out.
 pub fn close_on_exit_request(controller: &Entity<AppController>, cx: &mut App) {
     if controller.read(cx).state().blocks_exit() {
-        hide_main_window();
+        outside_update(cx, hide_main_window);
     } else {
         cx.quit();
     }
@@ -2431,8 +2438,10 @@ pub fn open_main_window(
         // Lock first: dropping `WS_THICKFRAME` changes the frame, and a size
         // measured against the old frame left a strip of empty body under the
         // footer.
-        lock_window_size();
-        place_main_window(theme::scaled(theme::PANEL_W), theme::scaled(theme::PANEL_H));
+        outside_update(cx, || {
+            lock_window_size();
+            place_main_window(theme::scaled(theme::PANEL_W), theme::scaled(theme::PANEL_H));
+        });
     }
     Ok(handle)
 }

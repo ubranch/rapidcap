@@ -54,7 +54,8 @@ use crate::{
     overlay::{close_recording_hud, open_recording_hud, open_region_overlay, overlay_key_bindings},
     platform::{
         PlatformEvent, PlatformRuntime, SingleInstance, hide_main_window, hide_recording_frame,
-        open_path, probe_payload, set_panel_recordable, show_main_window, show_recording_frame,
+        open_path, outside_update, probe_payload, set_panel_recordable, show_main_window,
+        show_recording_frame,
     },
     window::{key_bindings, open_main_window},
 };
@@ -201,18 +202,7 @@ fn main() -> anyhow::Result<()> {
                 | CaptureCommand::Measure
                     if matches!(controller.read(cx).state(), CaptureState::Selecting(_)) =>
                 {
-                    let _ = main_window.update(cx, |_view, window, _cx| {
-                        window.minimize_window();
-                    });
-                    if let Err(error) = open_region_overlay(cx, controller.clone()) {
-                        tracing::error!(%error, "open region overlay");
-                        let _ = controller.update(cx, |controller, cx| {
-                            controller.dispatch(CaptureCommand::Cancel, cx)
-                        });
-                        let _ = main_window.update(cx, |_view, window, _cx| {
-                            window.activate_window();
-                        });
-                    }
+                    open_selection(cx, controller.clone(), main_window);
                 }
                 CaptureCommand::ToggleVideo | CaptureCommand::ToggleGif
                     if matches!(controller.read(cx).state(), CaptureState::Finalizing(_)) =>
@@ -237,18 +227,7 @@ fn main() -> anyhow::Result<()> {
                             .and_then(platform::recall_region)
                             .is_none() =>
                 {
-                    let _ = main_window.update(cx, |_view, window, _cx| {
-                        window.minimize_window();
-                    });
-                    if let Err(error) = open_region_overlay(cx, controller.clone()) {
-                        tracing::error!(%error, "open region overlay");
-                        let _ = controller.update(cx, |controller, cx| {
-                            controller.dispatch(CaptureCommand::Cancel, cx)
-                        });
-                        let _ = main_window.update(cx, |_view, window, _cx| {
-                            window.activate_window();
-                        });
-                    }
+                    open_selection(cx, controller.clone(), main_window);
                 }
                 CaptureCommand::TogglePause => {
                     if let Some(sender) = recording_stop.lock().unwrap().as_ref() {
@@ -269,9 +248,11 @@ fn main() -> anyhow::Result<()> {
                     if let Some(sender) = recording_stop.lock().unwrap().take() {
                         let _ = sender.send(RecordingControl::Discard);
                     }
-                    hide_recording_frame();
                     close_recording_hud(&mut recording_hud.borrow_mut(), cx);
-                    show_main_window();
+                    outside_update(cx, || {
+                        hide_recording_frame();
+                        show_main_window();
+                    });
                     let _ = main_window.update(cx, |_view, window, _cx| {
                         window.activate_window();
                     });
@@ -287,9 +268,11 @@ fn main() -> anyhow::Result<()> {
                     if let Some(sender) = recording_stop.lock().unwrap().take() {
                         let _ = sender.send(RecordingControl::Discard);
                     }
-                    hide_recording_frame();
                     close_recording_hud(&mut recording_hud.borrow_mut(), cx);
-                    show_main_window();
+                    outside_update(cx, || {
+                        hide_recording_frame();
+                        show_main_window();
+                    });
                     let _ = main_window.update(cx, |_view, window, _cx| {
                         window.activate_window();
                     });
@@ -323,33 +306,6 @@ fn main() -> anyhow::Result<()> {
                             // The selection is over: its overlay must not be
                             // hidden for the grab and then shown again.
                             overlay::close_region_overlays(cx);
-                            // Both read monitor pixels, so a panel, Preview or
-                            // Editor over the target would land in the shot:
-                            // grab now, with every RapidCap window hidden, and
-                            // the capture crops this grab.
-                            #[cfg(windows)]
-                            {
-                                let (CaptureTarget::Region(region)
-                                | CaptureTarget::Window { region, .. }) = &target;
-                                let hidden = overlay::hide_for_freeze(cx);
-                                let grabbed = rapidcap_capture::freeze_screen(region, !hidden.is_empty());
-                                overlay::reminimize(&hidden);
-                                match grabbed {
-                                    Ok(frame) => rapidcap_capture::hold_frozen(Arc::new(
-                                        rapidcap_capture::FrozenScreen::new(region.clone(), frame),
-                                    )),
-                                    // A live capture now would see the windows
-                                    // just shown again, so the shot fails instead.
-                                    Err(error) if screenshot => {
-                                        tracing::error!(%error, "grab under pointer");
-                                        let _ = controller.update(cx, |controller, cx| {
-                                            controller.dispatch(CaptureCommand::Cancel, cx)
-                                        });
-                                        return;
-                                    }
-                                    Err(error) => tracing::warn!(%error, "grab under pointer"),
-                                }
-                            }
                             // macOS grabs live, after this: cut Preview and
                             // Editor out of it until the screenshot is saved.
                             #[cfg(target_os = "macos")]
@@ -358,12 +314,44 @@ fn main() -> anyhow::Result<()> {
                             }
                             #[cfg(not(any(windows, target_os = "macos")))]
                             let _ = screenshot;
-                            // Both grab monitor pixels, not the window, so a
-                            // panel over the target would land in the shot.
-                            hide_main_window();
-                            controller.update(cx, |controller, cx| {
-                                controller.set_target(target, cx)
-                            });
+                            // Outside this update: hiding and re-showing the
+                            // windows sends messages GPUI has to handle.
+                            cx.spawn(async move |cx| {
+                                // Both read monitor pixels, so a panel, Preview or
+                                // Editor over the target would land in the shot:
+                                // grab now, with every RapidCap window hidden, and
+                                // the capture crops this grab.
+                                #[cfg(windows)]
+                                {
+                                    let (CaptureTarget::Region(region)
+                                    | CaptureTarget::Window { region, .. }) = &target;
+                                    let hidden = overlay::hide_for_freeze();
+                                    let grabbed = rapidcap_capture::freeze_screen(region, !hidden.is_empty());
+                                    overlay::reminimize(&hidden);
+                                    match grabbed {
+                                        Ok(frame) => rapidcap_capture::hold_frozen(Arc::new(
+                                            rapidcap_capture::FrozenScreen::new(region.clone(), frame),
+                                        )),
+                                        // A live capture now would see the windows
+                                        // just shown again, so the shot fails instead.
+                                        Err(error) if screenshot => {
+                                            tracing::error!(%error, "grab under pointer");
+                                            let _ = controller.update(cx, |controller, cx| {
+                                                controller.dispatch(CaptureCommand::Cancel, cx)
+                                            });
+                                            return;
+                                        }
+                                        Err(error) => tracing::warn!(%error, "grab under pointer"),
+                                    }
+                                }
+                                // Both grab monitor pixels, not the window, so a
+                                // panel over the target would land in the shot.
+                                hide_main_window();
+                                controller.update(cx, |controller, cx| {
+                                    controller.set_target(target, cx)
+                                });
+                            })
+                            .detach();
                         }
                         Err(error) => {
                             tracing::error!(%error, ?command, "find capture under pointer");
@@ -385,9 +373,11 @@ fn main() -> anyhow::Result<()> {
                     if let Some(sender) = recording_stop.lock().unwrap().take() {
                         let _ = sender.send(RecordingControl::Discard);
                     }
-                    hide_recording_frame();
                     close_recording_hud(&mut recording_hud.borrow_mut(), cx);
-                    show_main_window();
+                    outside_update(cx, || {
+                        hide_recording_frame();
+                        show_main_window();
+                    });
                     let _ = main_window.update(cx, |_view, window, _cx| {
                         window.activate_window();
                     });
@@ -533,7 +523,7 @@ fn main() -> anyhow::Result<()> {
                                 controller.update(cx, |controller, cx| {
                                     controller.finish_quiet(Err(error.to_string()), cx)
                                 });
-                                show_main_window();
+                                outside_update(cx, show_main_window);
                                 return;
                             }
                         },
@@ -562,10 +552,10 @@ fn main() -> anyhow::Result<()> {
                     });
                     cx.spawn(async move |cx| {
                         let result = task.await;
+                        // The overlay minimised the panel. Restore it before
+                        // a pin opens, so the pin ends up with the focus.
+                        show_main_window();
                         cx.update(|cx| {
-                            // The overlay minimised the panel. Restore it before
-                            // a pin opens, so the pin ends up with the focus.
-                            show_main_window();
                             let result = match result {
                                 Ok(Extracted::Text(copied)) => {
                                     extract::announce(cx, &copied);
@@ -602,18 +592,19 @@ fn main() -> anyhow::Result<()> {
                     // The frame frozen before the overlay is the moment the user
                     // asked to wait past.
                     rapidcap_capture::release_frozen();
-                    hide_recording_frame();
                     close_recording_hud(&mut recording_hud.borrow_mut(), cx);
-                    match &target {
-                        CaptureTarget::Region(region) | CaptureTarget::Window { region, .. } => {
-                            show_recording_frame(region, theme::FRAME)
-                        }
-                    }
+                    let (CaptureTarget::Region(region) | CaptureTarget::Window { region, .. }) =
+                        &target;
+                    let region = region.clone();
+                    outside_update(cx, move || {
+                        hide_recording_frame();
+                        show_recording_frame(&region, theme::FRAME);
+                    });
                     match open_recording_hud(cx, controller.clone(), target.clone()) {
                         Ok(handle) => *recording_hud.borrow_mut() = Some(handle),
                         Err(error) => {
                             tracing::error!(%error, "open countdown HUD");
-                            hide_recording_frame();
+                            outside_update(cx, hide_recording_frame);
                             let _ = controller.update(cx, |controller, cx| {
                                 controller.dispatch(CaptureCommand::Cancel, cx)
                             });
@@ -640,48 +631,53 @@ fn main() -> anyhow::Result<()> {
                         if !wait.await {
                             return;
                         }
-                        cx.update(|cx| {
+                        let current = cx.update(|cx| {
                             let current = still_countdown.get() == ticket
                                 && matches!(
                                     controller.read(cx).state(),
                                     CaptureState::Countdown(active, _) if *active == kind
                                 );
-                            if !current {
-                                return;
+                            if current {
+                                recording_stop.lock().unwrap().take();
+                                close_recording_hud(&mut recording_hud.borrow_mut(), cx);
                             }
-                            recording_stop.lock().unwrap().take();
-                            hide_recording_frame();
-                            close_recording_hud(&mut recording_hud.borrow_mut(), cx);
-                            // Grab now, the way the pointer commands do: with every
-                            // RapidCap window hidden, across every monitor the
-                            // selection spans.
-                            #[cfg(windows)]
-                            {
-                                let (CaptureTarget::Region(region)
-                                | CaptureTarget::Window { region, .. }) = &target;
-                                let hidden = overlay::hide_for_freeze(cx);
-                                let grabbed = rapidcap_capture::freeze_screen(region, !hidden.is_empty());
-                                overlay::reminimize(&hidden);
-                                match grabbed {
-                                    Ok(frame) => rapidcap_capture::hold_frozen(Arc::new(
-                                        rapidcap_capture::FrozenScreen::new(region.clone(), frame),
-                                    )),
-                                    // A live grab now would see the windows just
-                                    // shown again, or miss a monitor: fail instead.
-                                    Err(error) => {
-                                        tracing::error!(%error, "delayed still grab");
-                                        controller.update(cx, |controller, cx| {
-                                            controller.finish_quiet(Err(error.to_string()), cx)
-                                        });
-                                        show_main_window();
-                                        return;
-                                    }
+                            current
+                        });
+                        if !current {
+                            return;
+                        }
+                        // From here to the grab, outside any update: hiding and
+                        // re-showing windows sends messages GPUI has to handle.
+                        hide_recording_frame();
+                        // Grab now, the way the pointer commands do: with every
+                        // RapidCap window hidden, across every monitor the
+                        // selection spans.
+                        #[cfg(windows)]
+                        {
+                            let (CaptureTarget::Region(region)
+                            | CaptureTarget::Window { region, .. }) = &target;
+                            let hidden = overlay::hide_for_freeze();
+                            let grabbed = rapidcap_capture::freeze_screen(region, !hidden.is_empty());
+                            overlay::reminimize(&hidden);
+                            match grabbed {
+                                Ok(frame) => rapidcap_capture::hold_frozen(Arc::new(
+                                    rapidcap_capture::FrozenScreen::new(region.clone(), frame),
+                                )),
+                                // A live grab now would see the windows just
+                                // shown again, or miss a monitor: fail instead.
+                                Err(error) => {
+                                    tracing::error!(%error, "delayed still grab");
+                                    controller.update(cx, |controller, cx| {
+                                        controller.finish_quiet(Err(error.to_string()), cx)
+                                    });
+                                    show_main_window();
+                                    return;
                                 }
                             }
-                            controller.update(cx, |controller, cx| {
-                                controller.begin_still(kind, cx);
-                                cx.emit(target);
-                            });
+                        }
+                        controller.update(cx, |controller, cx| {
+                            controller.begin_still(kind, cx);
+                            cx.emit(target);
                         });
                     })
                     .detach();
@@ -690,25 +686,26 @@ fn main() -> anyhow::Result<()> {
                     // Read now, not when the take ends: the pair has to be
                     // symmetric even if the setting is flipped mid-recording.
                     let hide_panel = settings.hide_panel_while_capturing;
-                    hide_recording_frame();
                     close_recording_hud(&mut recording_hud.borrow_mut(), cx);
-                    match &target {
-                        CaptureTarget::Region(region) | CaptureTarget::Window { region, .. } => {
-                            show_recording_frame(region, theme::FRAME)
-                        }
-                    }
+                    let (CaptureTarget::Region(region) | CaptureTarget::Window { region, .. }) =
+                        &target;
+                    let region = region.clone();
+                    outside_update(cx, move || {
+                        hide_recording_frame();
+                        show_recording_frame(&region, theme::FRAME);
+                    });
                     match open_recording_hud(cx, controller.clone(), target.clone()) {
                         Ok(handle) => *recording_hud.borrow_mut() = Some(handle),
                         Err(error) => {
                             tracing::error!(%error, "open recording HUD");
-                            hide_recording_frame();
+                            outside_update(cx, hide_recording_frame);
                             let _ = controller.update(cx, |controller, cx| {
                                 controller.dispatch(CaptureCommand::Cancel, cx)
                             });
                             return;
                         }
                     }
-                    stow_panel(hide_panel);
+                    outside_update(cx, move || stow_panel(hide_panel));
                     cx.activate(true);
                     let (stop_sender, stop_receiver) = mpsc::channel();
                     *recording_stop.lock().unwrap() = Some(stop_sender);
@@ -981,6 +978,31 @@ fn open_main_window_when_ready(
             }
         }
     }
+}
+
+/// Minimise the panel and open the selection overlay. A failure cancels the
+/// capture and brings the panel back.
+fn open_selection(
+    cx: &mut App,
+    controller: Entity<AppController>,
+    main_window: WindowHandle<window::MainWindow>,
+) {
+    let _ = main_window.update(cx, |_view, window, _cx| {
+        window.minimize_window();
+    });
+    let opening = open_region_overlay(cx, controller.clone());
+    cx.spawn(async move |cx| {
+        if let Err(error) = opening.await {
+            tracing::error!(%error, "open region overlay");
+            let _ = controller.update(cx, |controller, cx| {
+                controller.dispatch(CaptureCommand::Cancel, cx)
+            });
+            let _ = main_window.update(cx, |_view, window, _cx| {
+                window.activate_window();
+            });
+        }
+    })
+    .detach();
 }
 
 /// Put the panel out of the way for the length of a recording.

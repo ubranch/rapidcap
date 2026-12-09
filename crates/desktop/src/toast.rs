@@ -19,7 +19,8 @@ use crate::controller::AppController;
 use crate::gallery::{Kind, copy_capture};
 use crate::i18n::t;
 use crate::platform::{
-    exclude_from_capture, open_path, place_window, reveal_path, set_no_activate, work_area,
+    exclude_from_capture, open_path, outside_update, place_window, reveal_path, set_no_activate,
+    work_area,
 };
 use crate::{controls, preview, theme, thumbs};
 
@@ -114,13 +115,9 @@ fn show(cx: &mut App, output: &SavedOutput, thumb_dir: PathBuf) -> anyhow::Resul
     )?;
     if let Some(hwnd) = handle.update(cx, |_, window, _| hwnd(window))? {
         set_no_activate(hwnd);
-        place_window(
-            hwnd,
-            x.round() as i32,
-            y.round() as i32,
-            width.round() as i32,
-            height.round() as i32,
-        );
+        let (x, y) = (x.round() as i32, y.round() as i32);
+        let (width, height) = (width.round() as i32, height.round() as i32);
+        outside_update(cx, move || place_window(hwnd, x, y, width, height));
         exclude_from_capture(hwnd);
     }
     cx.global_mut::<Slot>().window = Some(handle);
@@ -335,13 +332,9 @@ pub fn show_message(cx: &mut App, title: String, url: Option<String>) -> anyhow:
     )?;
     if let Some(hwnd) = handle.update(cx, |_, window, _| hwnd(window))? {
         set_no_activate(hwnd);
-        place_window(
-            hwnd,
-            x.round() as i32,
-            y.round() as i32,
-            width.round() as i32,
-            height.round() as i32,
-        );
+        let (x, y) = (x.round() as i32, y.round() as i32);
+        let (width, height) = (width.round() as i32, height.round() as i32);
+        outside_update(cx, move || place_window(hwnd, x, y, width, height));
         exclude_from_capture(hwnd);
     }
     cx.set_global(MessageSlot(Some(handle)));
